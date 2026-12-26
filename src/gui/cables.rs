@@ -1,0 +1,359 @@
+//! What the window says about virtual cables.
+
+use eframe::egui::{Align, Label, Layout, RichText, Ui};
+
+use super::details::small;
+use super::rows::Row;
+use super::theme::*;
+use super::{Snapshot, Window};
+use crate::app::cables::{Cable, Problem, User};
+use crate::app::config::{Dest, Source, split_name};
+
+const GET_CABLE: &str = "https://vb-audio.com/Cable/";
+const SOUND_SETTINGS: &str = "ms-settings:sound";
+
+/// "A, B and C"
+fn listed(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [first @ .., last] => format!("{} and {last}", first.join(", ")),
+    }
+}
+
+fn names(users: &[User]) -> Vec<String> {
+    let mut out: Vec<String> = users.iter().map(|u| u.name.clone()).collect();
+    out.dedup();
+    out
+}
+
+fn verb(names: &[String], one: &str, more: &str) -> String {
+    format!("{} {}", listed(names), if names.len() == 1 { one } else { more })
+}
+
+/// "CABLE", "CABLE-A", "Line 1"
+fn short_name(c: &Cable) -> String {
+    let head = split_name(&c.play_name).0;
+    head.strip_suffix(" Input").map_or(head.clone(), String::from)
+}
+
+fn who_listens(c: &Cable) -> Option<String> {
+    (!c.listeners.is_empty()).then(|| verb(&names(&c.listeners), "is listening", "are listening"))
+}
+
+fn who_plays(c: &Cable) -> Option<String> {
+    let active: Vec<User> = c.players.iter().filter(|u| u.active).cloned().collect();
+    if !active.is_empty() {
+        return Some(verb(&names(&active), "plays into it", "play into it"));
+    }
+    (!c.players.is_empty()).then(|| verb(&names(&c.players), "is quiet now", "are quiet now"))
+}
+
+impl Snapshot {
+    /// Puts the cable's news on the second line of a row. The main thing is which name to pick in
+    /// the other program, until a program has done so.
+    pub fn output_line(&self, row: &mut Row<Dest>) {
+        let Some(c) = self.cables.leading_to(&row.what).filter(|_| row.present) else { return };
+        if Dest::Playback(c.play[0].clone()) != row.what && !self.fed(&row.what) {
+            row.subtitle = format!("Same cable as {}", split_name(&c.play_name).0);
+            return;
+        }
+        let pick = split_name(&c.record_name).0;
+        let problems = c.problems(self.config.patches());
+        row.warn = problems.iter().any(|p| !matches!(p, Problem::Mixed(_)));
+        row.subtitle = match problems.first() {
+            Some(Problem::Loop) => "A loop: its own sound goes back in".into(),
+            Some(Problem::BothEnds) => "Both ends are used here".into(),
+            Some(Problem::Default) => "All Windows sounds go in here".into(),
+            Some(Problem::Mixed(s)) => format!("Mixes {} sounds", s.len()),
+            None => match who_listens(c) {
+                Some(who) => who,
+                None if self.fed(&row.what) => format!("Nothing listens yet. Pick \"{pick}\" there"),
+                None => format!("In your program, pick \"{pick}\""),
+            },
+        };
+    }
+
+    pub fn input_line(&self, row: &mut Row<Source>) {
+        if !matches!(row.what, Source::Capture(_)) || !row.present {
+            return;
+        }
+        let Some(c) = self.cables.out_of(&row.what) else { return };
+        let pick = split_name(&c.play_name).0;
+        let problems = c.problems(self.config.patches());
+        let problem = problems.iter().find(|p| !matches!(p, Problem::Mixed(_)));
+        row.warn = problem.is_some();
+        row.subtitle = match problem {
+            Some(Problem::Loop) => "A loop: its own sound goes back in".into(),
+            Some(Problem::BothEnds) => "Both ends are used here".into(),
+            Some(_) => "All Windows sounds come out here".into(),
+            None => match who_plays(c) {
+                Some(who) => who,
+                None if self.has_cord(&row.what) => format!("Nothing plays yet. Pick \"{pick}\" there"),
+                None => format!("In your program, pick \"{pick}\""),
+            },
+        };
+    }
+
+    /// The whole story of a problem.
+    pub fn explain(&self, c: &Cable, p: &Problem) -> String {
+        let (into, out) = c.cords(self.config.patches());
+        let sources = |s: &[Source]| listed(&s.iter().map(|s| self.short_title(s)).collect::<Vec<_>>());
+        match p {
+            Problem::Loop => "This is a loop: what comes out of the cable goes straight back into it. Pull that cord.".into(),
+            Problem::BothEnds => {
+                let from: Vec<Source> = into.iter().map(|p| p.from.clone()).collect();
+                let to: Vec<String> = out.iter().map(|p| self.dest_name(&p.to)).collect();
+                format!(
+                    "Both ends of this cable have a cord, so {} goes straight on to {}, and not only to your program. \
+                     A cable carries sound one way. Use one for each direction.",
+                    sources(&from),
+                    listed(&to)
+                )
+            }
+            Problem::Default => {
+                let air = if let Some(t) = out.iter().find(|p| self.config.is_transmitter(&p.to)) {
+                    format!(" They go on air when {} is armed.", self.dest_name(&t.to))
+                } else if out.iter().any(|p| p.to == Dest::Peer) {
+                    format!(" They also go to {}, and on air if they reach a transmitter there.", self.peer_name())
+                } else {
+                    String::new()
+                };
+                format!(
+                    "Windows plays all its sounds into this cable, because it is the default playback device.{air} \
+                     Choose your speakers in Windows instead."
+                )
+            }
+            Problem::Mixed(from) => {
+                format!("{} go into this cable together. The program at the other end hears them mixed.", sources(from))
+            }
+        }
+    }
+
+    /// What a cable is used for, as "Radio to WSJT-X". None if it is free.
+    fn purpose(&self, c: &Cable) -> Option<String> {
+        if c.is_free(self.config.patches()) {
+            return None;
+        }
+        let (into, out) = c.cords(self.config.patches());
+        let mut from: Vec<String> = into.iter().map(|p| self.short_title(&p.from)).collect();
+        let mut to: Vec<String> = out.iter().map(|p| self.dest_name(&p.to)).collect();
+        from.extend(names(&c.players));
+        to.extend(names(&c.listeners));
+        let or_nothing = |l: Vec<String>| if l.is_empty() { "nothing yet".into() } else { listed(&l) };
+        Some(format!("{} to {}", or_nothing(from), or_nothing(to)))
+    }
+
+    /// Which cable to take for something else, and whether there is none left.
+    fn another(&self) -> (String, bool) {
+        let list = &self.cables.list;
+        let free: Vec<String> = list.iter().filter(|c| c.is_free(self.config.patches())).map(short_name).collect();
+        if !free.is_empty() {
+            return (format!("{}.", verb(&free, "is free", "are free")), false);
+        }
+        let used: Vec<String> =
+            list.iter().filter_map(|c| Some(format!("{}: {}", short_name(c), self.purpose(c)?))).collect();
+        let have = match list.len() {
+            1 => "You have one cable, and it is in use".to_string(),
+            n => format!("You have {n} cables, all in use"),
+        };
+        (format!("{have} ({}). You need one more.", used.join("; ")), true)
+    }
+}
+
+impl Window {
+    /// In a test it only says what it would open.
+    fn open_outside(&mut self, what: &str) {
+        if self.test {
+            println!("would open {what}");
+        } else if let Err(e) = crate::app::open(what) {
+            self.say(&format!("Windows could not open {what}: {e}"));
+        }
+    }
+
+    pub fn get_cable(&mut self, ui: &mut Ui) {
+        let r = ui.button("Get a virtual cable");
+        self.mark("get cable", r.rect);
+        if r.on_hover_text(format!("Opens {GET_CABLE} in your browser.")).clicked() {
+            self.open_outside(GET_CABLE);
+        }
+    }
+
+    /// The one line on the board when there is none.
+    pub fn no_cable(&mut self, mut ui: Ui) {
+        self.get_cable(&mut ui);
+        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            let text = RichText::new("No virtual cable. Programs like WSJT-X need one.").font(body(13.5));
+            ui.add(Label::new(text.color(pal(ui.ctx()).muted)).truncate());
+        });
+    }
+
+    fn sound_settings(&mut self, ui: &mut Ui) {
+        let r = ui.button("Open Windows sound settings");
+        self.mark("sound settings", r.rect);
+        if r.clicked() {
+            self.open_outside(SOUND_SETTINGS);
+        }
+    }
+
+    fn problems(&mut self, ui: &mut Ui, s: &Snapshot, c: &Cable, advice: bool) {
+        for p in c.problems(s.config.patches()) {
+            let pal = pal(ui.ctx());
+            let color = if matches!(p, Problem::Mixed(_)) { pal.ink } else { pal.warn_text };
+            ui.add(Label::new(RichText::new(s.explain(c, &p)).color(color)).wrap());
+            match p {
+                Problem::Default => self.sound_settings(ui),
+                Problem::BothEnds | Problem::Mixed(_) if advice => {
+                    let (text, none_left) = s.another();
+                    small(ui, text);
+                    if none_left {
+                        self.get_cable(ui);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// In the panel of a cable's row.
+    pub fn cable_details(&mut self, ui: &mut Ui, s: &Snapshot, c: &Cable, playback: bool) {
+        ui.separator();
+        let (how, who) = if playback {
+            let pick = &c.record_name;
+            (
+                format!("To use this in a program, pick \"{pick}\" as that program's microphone or input."),
+                who_listens(c).unwrap_or("Nothing is listening to this cable yet".into()),
+            )
+        } else {
+            let pick = &c.play_name;
+            (
+                format!("To get a program's sound here, pick \"{pick}\" as that program's speakers or output."),
+                who_plays(c).unwrap_or("Nothing plays into this cable yet".into()),
+            )
+        };
+        ui.add(Label::new(how).wrap());
+        small(ui, format!("{who}."));
+        if c.mixer {
+            small(ui, "VoiceMeeter's own settings decide what comes out of it.");
+        }
+        self.problems(ui, s, c, true);
+    }
+
+    /// "Cables on this PC" in the settings.
+    pub fn cable_overview(&mut self, ui: &mut Ui, s: &Snapshot) {
+        let list = &s.cables.list;
+        if !s.cables.checked {
+            small(ui, "Looking.");
+            return;
+        }
+        if list.is_empty() {
+            small(ui, "There is no virtual cable on this PC. Programs like WSJT-X need one to share sound with ShackPatch.");
+            self.get_cable(ui);
+            return;
+        }
+        for c in list {
+            let purpose = s.purpose(c);
+            let text = purpose.as_ref().map_or("free".into(), |p| p.clone());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(format!("{}:", short_name(c))).font(strong(15.0)));
+                ui.label(text);
+            });
+            small(ui, format!("In: {}. Out: {}.", split_name(&c.play_name).0, split_name(&c.record_name).0));
+            self.problems(ui, s, c, false);
+            ui.add_space(4.0);
+        }
+        if list.iter().all(|c| s.purpose(c).is_some()) {
+            let all = match list.len() {
+                1 => "It is in use".to_string(),
+                2 => "Both are in use".into(),
+                n => format!("All {n} are in use"),
+            };
+            small(ui, format!("{all}. A program needs one cable to listen and another to talk, so you may need more."));
+            self.get_cable(ui);
+        } else {
+            small(ui, "A program needs one cable to listen and another to talk.");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use shackpatch::link::Status;
+
+    use super::*;
+    use crate::app::board::LinkView;
+    use crate::app::cables::{Cables, End, pair};
+    use crate::app::config::{Config, Patch};
+
+    const LINE: &str = "Line (microHAM USB CODEC)";
+
+    /// A PC with these cables ("A", "B") and these cords.
+    fn pc(cables: &[&str], cords: Vec<(Source, Dest)>) -> Snapshot {
+        let ends = |side: &str| -> Vec<End> {
+            let name = |c: &&str| format!("CABLE-{c} {side} (VB-Audio Cable {c})");
+            cables.iter().map(name).map(|n| End { name: n.clone(), windows: n, device: None }).collect()
+        };
+        let (play, record) = (ends("Input"), ends("Output"));
+        let mut config = Config::default();
+        config.boards[0].patches = cords.into_iter().map(|(from, to)| Patch { from, to }).collect();
+        let names = |v: &[End]| v.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+        Snapshot {
+            config,
+            link: LinkView { status: Status::NoPeer, peer: None, found: vec![], lines: vec![] },
+            cables: Cables { checked: true, list: pair(&play, &record) },
+            captures: names(&record),
+            playbacks: names(&play),
+            patches: BTreeMap::new(),
+            levels: BTreeMap::new(),
+            mono: BTreeSet::new(),
+            armed: BTreeSet::new(),
+            drops: 0,
+            minutes_up: 0,
+            firewall: None,
+            problems: vec![],
+        }
+    }
+
+    fn input(c: &str) -> Dest {
+        Dest::Playback(format!("CABLE-{c} Input (VB-Audio Cable {c})"))
+    }
+
+    fn line_of(s: &Snapshot, d: &Dest) -> (String, bool) {
+        let side = s.outputs();
+        let row = side.shown.into_iter().chain(side.more).find(|r| r.what == *d).unwrap();
+        (row.subtitle, row.warn)
+    }
+
+    #[test]
+    fn a_cable_row_names_what_to_pick_until_a_program_listens() {
+        let mut s = pc(&["A"], vec![]);
+        assert_eq!(line_of(&s, &input("A")), ("In your program, pick \"CABLE-A Output\"".into(), false));
+        s = pc(&["A"], vec![(Source::Capture(LINE.into()), input("A"))]);
+        assert_eq!(line_of(&s, &input("A")), ("Nothing listens yet. Pick \"CABLE-A Output\" there".into(), false));
+    }
+
+    #[test]
+    fn says_which_cable_is_free_or_that_one_more_is_needed() {
+        let into = |c| (Source::Capture(LINE.into()), input(c));
+        assert_eq!(pc(&["A", "B"], vec![into("A")]).another(), ("CABLE-B is free.".into(), false));
+        let (text, none_left) = pc(&["A", "B"], vec![into("A"), into("B")]).another();
+        assert!(none_left);
+        assert_eq!(
+            text,
+            "You have 2 cables, all in use (CABLE-A: Line to nothing yet; CABLE-B: Line to nothing yet). You need one more."
+        );
+    }
+
+    #[test]
+    fn the_default_device_is_only_said_to_go_on_air_if_it_can() {
+        let mut s = pc(&["A"], vec![]);
+        let story = |s: &Snapshot| s.explain(&s.cables.list[0], &Problem::Default);
+        assert!(!story(&s).contains("on air"));
+        let tx = Dest::Playback("Speakers (Radio)".into());
+        s = pc(&["A"], vec![(Source::Capture("CABLE-A Output (VB-Audio Cable A)".into()), tx.clone())]);
+        s.config.devices.entry(tx.key()).or_default().transmit = true;
+        assert!(story(&s).contains("They go on air when Speakers is armed."));
+    }
+}

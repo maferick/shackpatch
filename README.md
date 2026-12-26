@@ -1,0 +1,74 @@
+# ShackPatch
+
+[![Build](https://github.com/maferick/shackpatch/actions/workflows/build.yml/badge.svg)](https://github.com/maferick/shackpatch/actions/workflows/build.yml)
+[![Download](https://img.shields.io/github/v/release/maferick/shackpatch?include_prereleases&label=download)](https://github.com/maferick/shackpatch/releases)
+[![Windows 11](https://img.shields.io/badge/Windows-11-0078D4)](#what-you-need)
+[![Licence: MIT](https://img.shields.io/badge/licence-MIT-green)](LICENSE)
+
+**A sound switchboard for a radio shack with two Windows PCs.**
+
+You plug a cord from an input to an output, like on an old telephone switchboard. One of the
+outputs is the other PC. What you plug in there shows up on the other PC as a new input, ready to be
+plugged in again.
+
+![The board on the PC with the radio: three cords, one of them to the other PC](docs/images/board-radio-pc.png)
+
+## What it is for
+
+Your radio hangs on one PC. The program you want to use runs on the other. ShackPatch carries the
+sound between them over your home network.
+
+- **Send the radio's sound to the other PC**, and send that PC's sound back to the transmitter.
+- **Send several signals at once.** Left and right of one radio can travel as two separate lines.
+- **Keep the transmitter quiet until you say so.** The output to the radio stays silent until you
+  arm it.
+- **Save a board per activity**, for example one for FT8 and one for voice.
+- **See what your virtual cables are doing**, and which name to pick in the other program.
+
+The same small program runs on both PCs. There is nothing to install.
+
+## What you need
+
+- Two PCs with Windows 11, on the same home network. A network cable works better than Wi-Fi.
+- A **virtual cable** such as VB-CABLE, but only if a program like WSJT-X has to hear or make the
+  sound. [Virtual cables](docs/virtual-cables.md) explains which end goes where.
+
+## Start in five steps
+
+1. Download `shackpatch.exe` from the [Releases page](https://github.com/maferick/shackpatch/releases), put it on both PCs and
+   double-click it.
+2. Windows may say it does not know the program: choose **More info**, then **Run anyway**. It
+   also asks whether the program may use the network. Allow it on **private** networks, on both PCs.
+3. When the dark strip says it found the other PC, click **Link the two PCs**. Once is enough.
+4. **Pin** the inputs and outputs you use, and give them your own names.
+5. Drag from the round jack of an input to the jack of an output.
+
+[Getting started](docs/getting-started.md) walks through each step.
+
+## Where it stands
+
+This is an early version. Read this before you connect a transmitter.
+
+- **Not yet tried with a real radio.** It has been tested with two copies on one PC, and with a real
+  VB-CABLE. Two real PCs, a real radio interface and long sessions still have to be tried.
+- **Tested on Windows 11 only.**
+- **No password and no encryption.** Any PC on your network can link to it. Use it on your own
+  network only.
+- **The transmit switch only holds back sound from ShackPatch.** It does not key your radio or stop
+  it from being keyed, and other programs can still play to the same output.
+  See [The transmitter switch](docs/transmitter.md).
+- **The sound is not compressed**: 16-bit, 48 kHz, one channel per line, about 0.8 megabit per
+  second each.
+
+## More to read
+
+- [Getting started](docs/getting-started.md)
+- [Virtual cables](docs/virtual-cables.md)
+- [The transmitter switch](docs/transmitter.md)
+- [Settings, and what to do when something does not work](docs/settings-and-problems.md)
+- [For developers](docs/for-developers.md): how it works, how to build it
+
+## Licence
+
+[MIT](LICENSE). The typeface is Barlow Semi Condensed (SIL Open Font License) and the icons are
+Phosphor (MIT).

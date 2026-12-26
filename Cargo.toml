@@ -1,0 +1,28 @@
+[package]
+name = "shackpatch"
+version = "0.1.0"
+description = "A switchboard for sound between two Windows PCs"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/maferick/shackpatch"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+audio_thread_priority = { version = "0.35", default-features = false }
+clap = { version = "4.6.10", features = ["derive"] }
+cpal = { version = "0.18.2", features = ["realtime"] }
+ctrlc = "3.5.4"
+eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "wgpu", "glow"] }
+egui-phosphor = "0.15.0"
+hound = "3.5.1"
+if-addrs = "0.16.0"
+png = "0.18.1"
+rtrb = "0.4.1"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+windows = { version = "0.62", features = ["Win32_NetworkManagement_WindowsFirewall", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Variant", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_Console", "Win32_Foundation", "Win32_System_Threading", "Win32_Media_Audio"] }
+
+# The audio maths is unusably slow for long simulated tests without optimisation.
+[profile.dev]
+opt-level = 2

@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ShackPatch redesign mockup (radio-side PC)</title>
+<link href="https://fonts.googleapis.com/css2?family=Barlow+Semi+Condensed:wght@400;500&display=swap" rel="stylesheet">
+<link href="https://cdn.jsdelivr.net/npm/@tabler/icons-webfont@latest/tabler-icons.min.css" rel="stylesheet">
+<style>
+body{margin:24px;background:#fff}
+#sbx{position:relative;max-width:680px;background:#E4E6E3;border:1px solid #B9BDB8;border-radius:10px;padding:14px 16px;font-family:'Barlow Semi Condensed',sans-serif;color:#1F2A30;font-size:14px;line-height:1.3}
+#sbx .grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);column-gap:90px}
+#sbx .row{display:flex;align-items:center;gap:9px;min-height:46px;padding:5px 10px;border-radius:6px;background:#F4F5F2;border:1px solid #C9CDC8;margin-top:8px}
+#sbx .rail .row{background:#33434B;border-color:#3E5059;color:#F1F3EF}
+#sbx .lbl{flex:1;min-width:0;font-weight:500}
+#sbx .lbl small{display:block;font-weight:400;font-size:12px;color:#5B666A}
+#sbx .rail .lbl small{color:#AEB8B6}
+#sbx .jack{flex:none;width:18px;height:18px;border-radius:50%;border:3px solid #B08D3C;background:#1B2327;box-sizing:border-box}
+#sbx .m{flex:none;display:flex;gap:2px}
+#sbx .m span{width:4px;height:14px;border-radius:1px;background:#C3C8C2}
+#sbx .rail .m span{background:#4B5D66}
+#sbx .m .on{background:#3FAE5A}
+#sbx .cap{font-size:12px;color:#5B666A;margin-top:14px}
+#sbx .more{font-size:12px;color:#5B666A;margin-top:10px;padding-left:2px}
+#sbx svg{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+</style>
+</head>
+<body>
+<div id="sbx">
+<div style="display:flex;align-items:center;gap:10px">
+<span style="font-size:18px;font-weight:500">RADIO-PC</span>
+<span style="margin-left:auto;font-size:13px;padding:4px 10px;border:1px solid #B9BDB8;border-radius:6px;background:#F4F5F2">Board: FT8 <i class="ti ti-chevron-down"></i></span>
+<span style="font-size:13px;padding:4px 10px;border:1px solid #B9BDB8;border-radius:6px;background:#F4F5F2"><i class="ti ti-settings"></i> Settings</span>
+</div>
+<div class="rail" style="background:#27343B;border-radius:8px;padding:10px 12px 12px;margin-top:12px;color:#F1F3EF">
+<div style="display:flex;align-items:center;gap:8px"><span style="width:10px;height:10px;border-radius:50%;background:#3FAE5A;flex:none"></span><span style="font-weight:500">Line to SHACK-PC</span><span style="margin-left:auto;font-size:12px;color:#AEB8B6">Linked, network steady, 14 ms delay</span></div>
+<div class="grid">
+<div class="row"><i class="ti ti-arrow-down-left"></i><span class="lbl">WSJT-X tones<small>Arrives from SHACK-PC</small></span><span class="m"><span></span><span></span><span></span><span></span><span></span></span><span class="jack" data-j="in-line" style="background:#C99700"></span></div>
+<div class="row"><span class="jack" data-j="out-line" style="background:#2F6DB5"></span><span class="lbl">Radio receive<small>Goes to SHACK-PC</small></span><span class="m"><span class="on"></span><span class="on"></span><span class="on"></span><span></span><span></span></span><i class="ti ti-arrow-up-right"></i></div>
+</div>
+</div>
+<div class="grid">
+<div>
+<div class="cap">Inputs on this PC</div>
+<div class="row"><i class="ti ti-radio"></i><span class="lbl">Radio receive<small>microHAM USB codec, left channel</small></span><span class="m"><span class="on"></span><span class="on"></span><span class="on"></span><span></span><span></span></span><span class="jack" data-j="in-rx" style="background:#2F6DB5"></span></div>
+<div class="row"><i class="ti ti-microphone"></i><span class="lbl">Station microphone<small>USB headset</small></span><span class="m"><span class="on"></span><span></span><span></span><span></span><span></span></span><span class="jack"></span></div>
+<div class="more"><i class="ti ti-chevron-right"></i> 6 more inputs</div>
+</div>
+<div>
+<div class="cap">Outputs on this PC</div>
+<div class="row" style="border-color:#C8372D;border-width:2px"><span class="jack" data-j="out-tx" style="background:#C99700"></span><span class="lbl">Radio transmit<small>microHAM USB codec</small></span><span style="flex:none;font-size:12px;font-weight:500;padding:2px 8px;border-radius:4px;background:#C8372D;color:#FFFFFF">Transmit, armed</span></div>
+<div class="row"><span class="jack"></span><span class="lbl">Shack speakers<small>Realtek audio</small></span><i class="ti ti-volume"></i></div>
+<div class="more"><i class="ti ti-chevron-right"></i> 3 more outputs</div>
+</div>
+</div>
+<div style="display:flex;align-items:center;gap:10px;margin-top:16px;padding-top:10px;border-top:1px solid #C9CDC8;font-size:13px">
+<span>2 cords in use. Nothing dropped in the last 10 minutes.</span>
+<span style="margin-left:auto;padding:4px 10px;border:1px solid #C8372D;border-radius:6px;color:#9E2A22;background:#F4F5F2">Unplug everything</span>
+</div>
+<svg id="sbx-c"></svg>
+</div>
+<script>
+(function(){
+const app=document.getElementById('sbx'),svg=document.getElementById('sbx-c');
+const cords=[['in-rx','out-line','#2F6DB5'],['in-line','out-tx','#C99700']];
+function pt(id){const e=app.querySelector('[data-j="'+id+'"]').getBoundingClientRect(),r=app.getBoundingClientRect();return [Math.round(e.left+e.width/2-r.left),Math.round(e.top+e.height/2-r.top)];}
+function draw(){let h='';cords.forEach(function(k){const a=pt(k[0]),b=pt(k[1]);const dx=Math.max(46,Math.round((b[0]-a[0])*0.55));h+='<path d="M'+a[0]+' '+a[1]+' C'+(a[0]+dx)+' '+(a[1]+12)+','+(b[0]-dx)+' '+(b[1]+12)+','+b[0]+' '+b[1]+'" fill="none" stroke="'+k[2]+'" stroke-width="4" stroke-linecap="round"/>';});svg.innerHTML=h;}
+draw();setTimeout(draw,300);setTimeout(draw,1200);
+window.addEventListener('resize',draw);
+})();
+</script>
+</body>
+</html>
