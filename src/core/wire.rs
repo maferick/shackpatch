@@ -115,7 +115,9 @@ pub fn read(b: &[u8]) -> Datagram<'_> {
                 k => Some(Datagram::Message(k, body)),
             }
         }
-        [b'S', b'H', b'P', b'K', v, 1, json @ ..] if *v > VERSION => Beacon::decode(json, Age::Newer),
+        [b'S', b'H', b'P', b'K', v, 1, json @ ..] => {
+            Beacon::decode(json, if *v > VERSION { Age::Newer } else { Age::Older })
+        }
         _ => None,
     };
     known().unwrap_or(Datagram::Foreign)
@@ -130,6 +132,8 @@ mod tests {
         let b = Beacon { id: "a".into(), name: "A".into(), reply: false, adding: true };
         let mut bytes = b.encode();
         assert_eq!(read(&bytes), Datagram::Beacon(b.clone(), Age::Same));
+        bytes[4] = 1;
+        assert_eq!(read(&bytes), Datagram::Beacon(b.clone(), Age::Older));
         bytes[4] = 3;
         assert_eq!(read(&bytes), Datagram::Beacon(b, Age::Newer));
         bytes[5] = Kind::Start as u8;

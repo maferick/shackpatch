@@ -4,6 +4,7 @@ pub mod cables;
 pub mod config;
 pub mod devices;
 pub mod firewall;
+pub mod http;
 pub mod input;
 pub mod net;
 pub mod patching;
@@ -13,6 +14,7 @@ pub mod stalls;
 pub mod secret;
 pub mod taps;
 pub mod transmit;
+pub mod update;
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};

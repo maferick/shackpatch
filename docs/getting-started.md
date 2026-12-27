@@ -54,6 +54,11 @@ pins, loudness and the transmitter mark are the same on all boards.
 
 ![One radio input split into left and right, each sent as its own line](images/split-left-right.png)
 
+## New versions
+
+When a line says that a new version is out, click **Update**, and do the same on the other PC. See
+[New versions](settings-and-problems.md#new-versions).
+
 ## What is remembered
 
 Everything except "armed" is remembered in `shackpatch.json` next to the program. If you used an

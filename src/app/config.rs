@@ -234,6 +234,9 @@ pub struct TestSettings {
     pub code: Option<String>,
     /// How long a code lasts, instead of two minutes.
     pub code_lasts_s: Option<f64>,
+    /// A pretend GitHub on this PC, like http://127.0.0.1:8000. Without it, a test run never asks
+    /// for newer versions.
+    pub update_feed: Option<String>,
     /// Folder for a WAV file of what reaches each pretend output, one per cord.
     pub record_to: Option<PathBuf>,
 }
@@ -241,6 +244,26 @@ pub struct TestSettings {
 impl TestSettings {
     pub fn pretending(&self) -> bool {
         !self.pretend_inputs.is_empty() || !self.pretend_outputs.is_empty()
+    }
+}
+
+/// Looking for newer versions.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateSettings {
+    /// Once a day.
+    pub check: bool,
+    /// Seconds since 1970.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_check: Option<u64>,
+    /// The newest version that was found, if it was newer than the program then.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub newest: Option<String>,
+}
+
+impl Default for UpdateSettings {
+    fn default() -> Self {
+        UpdateSettings { check: true, last_check: None, newest: None }
     }
 }
 
@@ -272,6 +295,7 @@ pub struct Config {
     pub sources: BTreeMap<String, SourceSettings>,
     /// By `Source::key` or `Dest::key`.
     pub devices: BTreeMap<String, DeviceSettings>,
+    pub updates: UpdateSettings,
     #[serde(skip_serializing_if = "is_any_address")]
     pub listen_on: std::net::IpAddr,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -302,6 +326,7 @@ impl Default for Config {
             patches: vec![],
             sources: BTreeMap::new(),
             devices: BTreeMap::new(),
+            updates: UpdateSettings::default(),
             listen_on: any_address(),
             test: None,
         }
@@ -509,7 +534,7 @@ mod tests {
         assert_eq!(serde_json::from_str::<Config>(&text).unwrap(), c);
         assert!(!text.contains("listen_on") && !text.contains("test\":"));
         let old: Config = serde_json::from_str("{\"port\": 5000}").unwrap();
-        assert_eq!((old.port, old.buffer_ms, old.station), (5000, 40, None));
+        assert_eq!((old.port, old.buffer_ms, old.station, old.updates.check), (5000, 40, None, true));
     }
 
     #[test]

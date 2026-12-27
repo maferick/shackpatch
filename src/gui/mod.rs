@@ -1,5 +1,6 @@
 //! The window.
 
+mod about;
 mod cables;
 mod details;
 mod panel;
@@ -24,7 +25,9 @@ use crate::app::board::{Board, LinkView, PatchView};
 use crate::app::cables::Cables;
 use crate::app::config::{Config, Dest, Patch, Source};
 use crate::app::firewall::Verdict;
+use crate::app::update::{self, newer};
 use crate::app::{cpu_seconds, now_ns, stalls};
+use shackpatch::release::{Feed, Version};
 use details::{Naming, Open};
 use panel::Held;
 use rows::Mood;
@@ -59,6 +62,9 @@ pub struct Snapshot {
     minutes_up: u64,
     firewall: Option<Verdict>,
     problems: Vec<String>,
+    /// A newer version that is out.
+    newer: Option<Version>,
+    update: update::State,
 }
 
 /// Keeps the window from drawing itself more often than the eye needs. Without a graphics card a
@@ -90,6 +96,9 @@ pub struct Window {
     script: Script,
     test: bool,
     settings_open: bool,
+    notices_open: bool,
+    /// Asked to update, and has to say that the sound may stop.
+    sure_update: bool,
     draft: Draft,
     buffer_draft: Option<u32>,
     held: Option<Held>,
@@ -121,6 +130,7 @@ impl Snapshot {
         let cables = board.cables.lock().unwrap().clone();
         let seen = board.seen.lock().unwrap();
         let problems = [start_note, &seen.port_error, &seen.save_error, &seen.key_error];
+        let newer = newer(config.updates.newest.as_ref());
         Snapshot {
             config,
             link,
@@ -135,6 +145,8 @@ impl Snapshot {
             minutes_up: now_ns() / 60_000_000_000,
             firewall: seen.firewall,
             problems: problems.into_iter().flatten().cloned().collect(),
+            newer,
+            update: board.updates.state.lock().unwrap().clone(),
         }
     }
 
@@ -143,6 +155,17 @@ impl Snapshot {
         let name = on_board.map(|m| m.name.clone()).or_else(|| self.config.peer.as_ref()?.name.clone());
         name.unwrap_or_else(|| "the other PC".into())
     }
+}
+
+/// A bar across the window.
+fn notice<R>(ui: &mut Ui, show: impl FnOnce(&mut Ui) -> R) {
+    let c = pal(ui.ctx());
+    egui::Frame::new()
+        .fill(c.notice)
+        .stroke(Stroke::new(1.0, c.notice_edge))
+        .corner_radius(6.0)
+        .inner_margin(egui::Margin::symmetric(12, 6))
+        .show(ui, |ui| ui.horizontal(show));
 }
 
 impl Window {
@@ -176,32 +199,20 @@ impl Window {
 
     /// Things that need the user's attention, each with the button that solves it.
     fn banners(&mut self, ui: &mut Ui, s: &Snapshot) {
-        let c = pal(ui.ctx());
-        let frame = || {
-            egui::Frame::new()
-                .fill(c.notice)
-                .stroke(Stroke::new(1.0, c.notice_edge))
-                .corner_radius(6.0)
-                .inner_margin(egui::Margin::symmetric(12, 6))
-        };
         for p in &s.problems {
-            frame().show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(p);
-            });
+            notice(ui, |ui| ui.label(p));
         }
         if matches!(s.firewall, Some(Verdict::Blocked | Verdict::NotAllowed)) {
-            frame().show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        self.allow_button(ui);
-                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            ui.add(egui::Label::new("Windows Firewall is keeping the other PC out.").wrap());
-                        });
+            notice(ui, |ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    self.allow_button(ui);
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(egui::Label::new("Windows Firewall is keeping the other PC out.").wrap());
                     });
                 });
             });
         }
+        self.update_line(ui, s);
     }
 
     fn footer(&mut self, ui: &mut Ui, s: &Snapshot) {
@@ -270,6 +281,7 @@ impl Window {
         println!("== {} {title}", s.config.display_name());
         println!("   board {:?}, line: {}", s.config.boards[s.config.board].name, s.line_text().0);
         s.report_station();
+        s.report_updates();
         println!("   refused {} datagrams", self.board.net.refused.load(Relaxed));
         for r in s.incoming() {
             println!("   incoming {:?} color {:?} present {}", r.title, s.color_of(&r.what), r.present);
@@ -320,6 +332,7 @@ impl eframe::App for Window {
 
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         self.frames += 1;
+        self.follow_update(ui);
         let s = Snapshot::take(&self.board, &self.start_note);
         let pretend = s.config.test.as_ref().and_then(|t| t.in_front);
         self.pace.drew(pretend.unwrap_or_else(|| ui.input(|i| i.focused)));
@@ -345,7 +358,10 @@ impl eframe::App for Window {
         }
         egui::CentralPanel::default().frame(bar(c.panel, 18, 4)).show(ui, |ui| {
             self.banners(ui, &s);
-            if self.settings_open && !beside {
+            if self.notices_open {
+                self.board.watch.lock().unwrap().clear();
+                self.notices(ui);
+            } else if self.settings_open && !beside {
                 self.board.watch.lock().unwrap().clear();
                 self.settings(ui, &s, false);
             } else {
@@ -364,7 +380,13 @@ pub fn run(o: Options) -> Result<()> {
     };
     let (config, start_note) = Config::load(&path, o.listen_on, o.test);
     let listen_on = o.listen_on.unwrap_or(config.listen_on);
-    let script = match (&o.script, &o.screenshot) {
+    let feed = match &config.test {
+        _ if !o.test => Some(Feed::GitHub),
+        t => t.as_ref().and_then(|t| Feed::pretend(t.update_feed.as_ref()?)),
+    };
+    // After an update the same arguments come back, but a test goes on with another script.
+    let after = |p: &PathBuf| if update::after_update() { p.with_extension("after.txt") } else { p.clone() };
+    let script = match (&o.script.as_ref().map(after), &o.screenshot) {
         (Some(p), _) => {
             let _ = std::fs::remove_file(script::log_file(p));
             Script::read(p).inspect_err(|e| script::log(p, &format!("{e:#}")))?
@@ -379,7 +401,7 @@ pub fn run(o: Options) -> Result<()> {
     let title = format!("ShackPatch on {}", config.display_name());
     let look = config.look;
     crate::app::keep_pace();
-    let (board, threads) = Board::start(path, config, listen_on);
+    let (board, threads) = Board::start(path, config, listen_on, feed);
 
     let mut viewport = egui::ViewportBuilder::default();
     if quiet {
@@ -414,6 +436,8 @@ pub fn run(o: Options) -> Result<()> {
                 script,
                 test: o.test,
                 settings_open: false,
+                notices_open: false,
+                sure_update: false,
                 draft: Draft::default(),
                 buffer_draft: None,
                 held: None,
@@ -437,6 +461,12 @@ pub fn run(o: Options) -> Result<()> {
     );
     board.shut_down(threads);
     result.map_err(|e| anyhow!("cannot open the window: {e}"))?;
+    if let Err(e) = update::hand_over(&board) {
+        if o.test {
+            return Err(e);
+        }
+        crate::app::show_error(&format!("{e:#}"));
+    }
     match failed.lock().unwrap().take() {
         Some(why) => Err(anyhow!("script: {why}")),
         None => Ok(()),

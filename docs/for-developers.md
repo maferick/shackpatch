@@ -22,17 +22,19 @@ instead.
                 simulated time: packet, packetizer, seq, arrival, jitter, drift, resample, engine,
                 wire (what a datagram is), secure (sessions between members), pairing (joining
                 with a code), control (messages between members), link (the members, and which
-                one is on the board)
+                one is on the board), release (what counts as a newer version)
     src/app/    board (what is wanted), patching (makes it run), taps (one stream per input),
                 transmit (the safe and armed gate), cables (which devices are one
                 virtual cable, and who uses it), stalls (how late the audio threads run),
                 secret (the station key in the settings), net, devices, input, config,
-                firewall, autostart, and the send and recv commands
+                update (looks for a newer version and installs it), http, firewall, autostart, and
+                the send and recv commands
     src/gui/    the window: panel (the board), rows (what is on it and what it says), details
                 (the small panels), cables (what it says about them), station (pairing),
-                settings, theme, script
+                about (also newer versions), settings, theme, script
     tools/      release.ps1 builds the program to give away; analyse_wav.py checks a recorded tone;
-                bad_network.py loses and delays packets; outsider.rs attacks two running copies
+                bad_network.py loses and delays packets; outsider.rs attacks two running copies;
+                feed.rs is a pretend GitHub; notices.py lists other people's work
 
 The audio threads run with raised priority, and the one that receives never waits for a lock that
 the window or the housekeeping holds. The window draws itself only when something on it changes, at
@@ -56,6 +58,22 @@ program, checks that, puts it in `dist` and prints the SHA-256:
 
 If linking fails with `LNK1104: cannot open file`, the folder path is too long for the Microsoft
 linker (260 characters). Move the project or set `CARGO_TARGET_DIR` to a short path.
+
+## Make a release
+
+1. Put the new version in `Cargo.toml`, and run `cargo test`, which also updates `Cargo.lock`.
+2. If a crate was added or updated, run `python tools/notices.py`. It writes
+   `THIRD-PARTY-NOTICES.md` again, and stops at a licence that is not on its list. A test fails if you
+   forget.
+3. Commit, and push a tag with the same version: `git tag v0.3.0`, `git push origin v0.3.0`.
+4. The workflow `release.yml` tests, builds, and makes a **draft** release. Download its
+   `shackpatch.exe` and try it. Write what is new.
+5. Publish the draft, **not** as a pre-release, and leave **Set as the latest release** on. From then
+   on running copies find it. They ignore drafts and pre-releases.
+
+A tag must look like `v0.3.0` and the program must be called `shackpatch.exe`, or updating does not
+work. If you ever change the network format, raise the version in `wire.rs`, and keep the beacon as it
+is, so that both sides can say who is older.
 
 ## Commands for testing
 
@@ -103,14 +121,21 @@ only print what they would open. `record_to` saves what reaches each output. Wit
 `src/gui/script.rs`. A step that fails ends the run with exit code 1 and a `.log` file next to the
 script.
 
+`"update_feed": "http://127.0.0.1:8123"` in the test section makes a pretend GitHub on this PC the
+place to look for newer versions. Without it, a test run never asks. `cargo run --example feed` is such
+a GitHub: the top of `tools/feed.rs` tells how to offer a good, a broken or a forged program. After an
+update, the test goes on with the script `<name>.after.txt`.
+
+`cargo test real_github -- --ignored` asks the real GitHub, to see that it still answers as expected.
+
 `cargo run --example outsider` plays an attacker without the station key against running copies on this
 PC. The top of `tools/outsider.rs` lists what it can do. `report` prints how many datagrams a copy
 refused.
 
 ## Licences of what is built in
 
-The typeface is Barlow Semi Condensed (SIL Open Font License, `assets/fonts/OFL.txt`). The icons are
-Phosphor (MIT), through the `egui-phosphor` crate.
+See [THIRD-PARTY-NOTICES.md](../THIRD-PARTY-NOTICES.md), made by `tools/notices.py`. The program
+shows the same text.
 
 ---
 

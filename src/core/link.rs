@@ -75,6 +75,8 @@ struct Member {
     hello_ns: Option<u64>,
     hears_us: bool,
     shows_us: bool,
+    /// Which ShackPatch it runs; empty if it did not say.
+    version: String,
     lines: Vec<Line>,
     /// Labels it still has on one of its boards, but not on the one in use.
     resting: Vec<String>,
@@ -195,6 +197,16 @@ impl Link {
         }
     }
 
+    /// Which ShackPatch a member runs, while it is on. Empty if it is too old to say.
+    pub fn version_of(&self, id: &str, now: u64) -> Option<&str> {
+        self.members.get(id).filter(|m| fresh(m.hello_ns, now, LOST_AFTER_NS)).map(|m| m.version.as_str())
+    }
+
+    /// Whether a member that is not linked speaks an older or newer language than this program.
+    pub fn age_of(&self, id: &str) -> Age {
+        self.found.get(id).map_or(Age::Same, |f| f.age)
+    }
+
     /// Lines the PC on the board offers right now.
     pub fn lines(&self, now: u64) -> &[Line] {
         self.on_board().filter(|m| fresh(m.hello_ns, now, LOST_AFTER_NS)).map_or(&[], |m| &m.lines)
@@ -232,6 +244,7 @@ impl Link {
                 shows,
                 lines: if shows { lines.to_vec() } else { vec![] },
                 resting: if shows { resting.to_vec() } else { vec![] },
+                version: env!("CARGO_PKG_VERSION").into(),
             };
             Some((m.addr?, seal(sessions.current(id)?, &message)?))
         };
@@ -309,7 +322,7 @@ impl Link {
             return events;
         }
         match m {
-            Message::Hello { name, hears, shows, lines, resting } => {
+            Message::Hello { name, hears, shows, lines, resting, version } => {
                 // Whoever has the station key is a member, also when another member let it in.
                 let new = !self.members.contains_key(id);
                 let m = self.members.entry(id.clone()).or_default();
@@ -321,6 +334,7 @@ impl Link {
                     self.hurry = true;
                 }
                 m.hello_ns = Some(now);
+                m.version = version;
                 (m.hears_us, m.shows_us) = (hears, shows);
                 let kept = |old: &String| lines.iter().any(|l| l.label == *old) || resting.contains(old);
                 let pulled: Vec<String> = m.lines.iter().map(|l| &l.label).filter(|l| !kept(l)).cloned().collect();
@@ -458,6 +472,21 @@ mod tests {
 
     fn all(_: u8, _: u8) -> bool {
         true
+    }
+
+    #[test]
+    fn members_tell_which_version_they_run_while_they_are_on() {
+        let key = StationKey::new_random();
+        let (mut a, mut b) = (pc(1, &key, &[2]), pc(2, &key, &[1]));
+        assert_eq!(a.link.version_of("id2", 0), None);
+        run(&mut [&mut a, &mut b], 0, 3 * S, |_, _| true);
+        assert_eq!(a.link.version_of("id2", 3 * S), Some(env!("CARGO_PKG_VERSION")));
+        run(&mut [&mut a], 3 * S, 8 * S, |_, _| true);
+        assert_eq!(a.link.version_of("id2", 8 * S), None);
+        // After an update it speaks a language we do not know.
+        let beacon = b.link.beacon(true, false);
+        a.link.on_beacon(beacon, Age::Newer, addr(2), 8 * S);
+        assert_eq!((a.link.status(8 * S), a.link.age_of("id2")), (Status::Looking, Age::Newer));
     }
 
     #[test]

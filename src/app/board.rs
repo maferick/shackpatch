@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
@@ -19,14 +19,16 @@ use anyhow::Result;
 use shackpatch::control::{Goodbye, Line};
 use shackpatch::link::{Found, Link, Status};
 use shackpatch::pairing::{self, Host, HostState, Join, Refusal, SavedMember, Welcome, random_code};
+use shackpatch::release::Feed;
 use shackpatch::secure::StationKey;
-use shackpatch::wire::Kind;
+use shackpatch::wire::{Age, Kind};
 
 use super::cables::{self, Cables};
 use super::config::{Config, DeviceSettings, Dest, Patch, SavedBoard, SavedPeer, SavedStation, Source, SourceSettings};
 use super::firewall::{self, Verdict};
 use super::net::Net;
 use super::transmit::Transmitters;
+use super::update::{self, Updates};
 use super::{now_ns, patching, secret};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -124,6 +126,7 @@ pub struct Board {
     undo: Mutex<Option<(Undo, String, Instant)>>,
     /// Cords that went because the other PC pulled their line, in case it changes its mind.
     pulled_there: Mutex<Vec<(Patch, Instant)>>,
+    pub updates: Updates,
     /// Things to tell the user once.
     pub notices: Mutex<Vec<String>>,
     /// Makes the window draw itself again.
@@ -137,6 +140,8 @@ pub struct MemberView {
     pub id: String,
     pub name: String,
     pub status: Status,
+    /// The version it runs, while it is on. Empty if it is too old to say.
+    pub version: Option<String>,
 }
 
 /// Everything about the station and the other PC that the window shows.
@@ -150,6 +155,8 @@ pub struct LinkView {
     pub other: Option<String>,
     /// All members except this PC.
     pub members: Vec<MemberView>,
+    /// Whether the PC on the board speaks an older or newer language.
+    pub other_age: Age,
     pub found: Vec<Found>,
     pub lines: Vec<Line>,
     /// The code this PC shows, and how that goes.
@@ -159,7 +166,7 @@ pub struct LinkView {
 }
 
 impl Board {
-    fn new(path: PathBuf, config: Config, listen_on: IpAddr, link: Link) -> Board {
+    fn new(path: PathBuf, config: Config, listen_on: IpAddr, link: Link, feed: Option<Feed>) -> Board {
         Board {
             path,
             listen_on,
@@ -176,6 +183,7 @@ impl Board {
             watch: Mutex::default(),
             undo: Mutex::default(),
             pulled_there: Mutex::default(),
+            updates: Updates::new(feed),
             notices: Mutex::default(),
             on_change: OnceLock::new(),
             stop: AtomicBool::new(false),
@@ -183,11 +191,11 @@ impl Board {
         }
     }
 
-    /// Starts the background threads.
-    pub fn start(path: PathBuf, config: Config, listen_on: IpAddr) -> (Arc<Board>, Vec<JoinHandle<()>>) {
+    /// Starts the background threads. `feed` is where newer versions come from.
+    pub fn start(path: PathBuf, config: Config, listen_on: IpAddr, feed: Option<Feed>) -> (Arc<Board>, Vec<JoinHandle<()>>) {
         let mut link = Link::new(config.network_id(), config.display_name());
         let key_error = open_station(&mut link, &config).err();
-        let board = Arc::new(Board::new(path, config, listen_on, link));
+        let board = Arc::new(Board::new(path, config, listen_on, link, feed));
         board.seen.lock().unwrap().key_error = key_error;
         let run = |name: &str, f: fn(&Arc<Board>)| {
             let b = board.clone();
@@ -200,6 +208,8 @@ impl Board {
             run("firewall", watch_firewall),
             run("cables", cables::watch),
         ];
+        // Not among those that are waited for: closing the window must not wait for the network.
+        run("updates", update::run);
         (board, threads)
     }
 
@@ -209,7 +219,13 @@ impl Board {
         for t in threads {
             let _ = t.join();
         }
+        self.net.close();
         self.save_if_needed();
+    }
+
+    /// The settings file.
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     pub fn stopping(&self) -> bool {
@@ -768,11 +784,17 @@ impl Board {
             (p.host.as_ref().map(|h| (h.code().to_string(), h.state(now))), p.tried.clone())
         };
         let link = self.link.lock().unwrap();
-        let view = |m: SavedMember| MemberView { status: link.status_of(&m.id, now), id: m.id, name: m.name };
+        let view = |m: SavedMember| MemberView {
+            status: link.status_of(&m.id, now),
+            version: link.version_of(&m.id, now).map(Into::into),
+            id: m.id,
+            name: m.name,
+        };
         LinkView {
             station: station.filter(|_| link.key().is_some()),
             status: link.status(now),
             other: link.other().cloned(),
+            other_age: link.other().map_or(Age::Same, |id| link.age_of(id)),
             members: link.members().into_iter().map(view).collect(),
             found: link.found().cloned().collect(),
             lines: link.lines(now).to_vec(),
@@ -833,7 +855,7 @@ mod tests {
 
     fn named(id: &str) -> Board {
         let link = Link::new(id.into(), id.to_uppercase());
-        Board::new(PathBuf::new(), Config::default(), std::net::Ipv4Addr::LOCALHOST.into(), link)
+        Board::new(PathBuf::new(), Config::default(), std::net::Ipv4Addr::LOCALHOST.into(), link, None)
     }
 
     /// Lets `new` type the code that `host` shows. Neither has threads or a socket, so this carries
@@ -1037,7 +1059,7 @@ mod tests {
         there.on_greeting(Kind::Answer, &answer[wire::HEAD..], from, 0);
         let session = b.link.lock().unwrap().sessions()[0].clone();
         let line = Line { label: "Mic".into(), title: "Voice".into(), color: Some(3), stream: 1 };
-        let hello = |lines| Message::Hello { name: "A".into(), hears: true, shows: true, lines, resting: vec![] };
+        let hello = |lines| Message::Hello { name: "A".into(), hears: true, shows: true, lines, resting: vec![], version: String::new() };
         let tell = |lines| b.link.lock().unwrap().on_message(&session, hello(lines), from, now_ns());
         tell(vec![line.clone()]);
         b.set_transmitter(&radio(), true);

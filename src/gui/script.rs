@@ -14,8 +14,11 @@
 //! key Escape
 //! shot C:\pictures\one.png
 //! size 1040 860             window size
+//! scroll -400              turn the wheel where the pointer is; less than 0 goes down
 //! close
 //! ```
+//!
+//! After an update, the program goes on with `<script>.after.txt`.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -24,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
 use eframe::egui::{
-    Color32, ColorImage, Context, Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, ViewportCommand,
+    Color32, ColorImage, Context, Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, PointerButton, Pos2, RawInput, Rect, TouchPhase, ViewportCommand,
 };
 
 #[derive(Clone, Debug)]
@@ -37,6 +40,7 @@ enum Step {
     Text(String),
     Shot(PathBuf),
     Size(f32, f32),
+    Scroll(f32),
     Report(String),
     Close,
 }
@@ -109,6 +113,10 @@ impl Script {
                 "size" => {
                     let (w, h) = rest.split_once(' ').context("size needs two numbers")?;
                     s.steps.push_back(Step::Size(w.parse()?, h.parse()?));
+                    s.steps.push_back(Step::Wait(Duration::from_millis(500)));
+                }
+                "scroll" => {
+                    s.steps.push_back(Step::Scroll(rest.parse()?));
                     s.steps.push_back(Step::Wait(Duration::from_millis(500)));
                 }
                 "report" => s.steps.push_back(Step::Report(rest.into())),
@@ -206,6 +214,13 @@ impl Script {
                 }
             }),
             Some(Step::Size(w, h)) => ctx.send_viewport_cmd(ViewportCommand::InnerSize([w, h].into())),
+            Some(Step::Scroll(y)) => input.events.push(Event::MouseWheel {
+                unit: MouseWheelUnit::Point,
+                delta: eframe::egui::vec2(0.0, y),
+                phase: TouchPhase::Move,
+                source: MouseWheelSource::Wheel,
+                modifiers: Modifiers::NONE,
+            }),
             Some(Step::Report(title)) => self.report = Some(title),
             Some(Step::Close) => ctx.send_viewport_cmd(ViewportCommand::Close),
         }

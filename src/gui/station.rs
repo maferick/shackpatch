@@ -68,6 +68,14 @@ fn refusal(why: Refusal, host: &str) -> String {
     }
 }
 
+/// The same when no PC shows a code any more, so that there is nothing to retype.
+fn no_longer(why: Refusal, host: &str) -> String {
+    match why {
+        Refusal::Wrong => format!("That code is no longer valid. Click Add a PC on {host} for a new one."),
+        why => refusal(why, host),
+    }
+}
+
 fn clock(left_ns: u64) -> String {
     let s = left_ns.div_ceil(1_000_000_000);
     format!("{}:{:02}", s / 60, s % 60)
@@ -300,7 +308,7 @@ impl Window {
         let host = hosts.iter().find(|h| Some(&h.id) == self.doing.host.as_ref()).or(hosts.first()).copied();
         let Some(host) = host else {
             ui.label(RichText::new("Join a station").font(strong(15.0)));
-            let tried = s.link.joining.as_ref().and_then(|(name, why)| Some(refusal((*why)?, name)));
+            let tried = s.link.joining.as_ref().and_then(|(name, why)| Some(no_longer((*why)?, name)));
             match tried {
                 Some(text) => ui.label(RichText::new(text).color(STRIP.warn_text)),
                 None => small(ui, "Go to a PC that is in the station and click Add a PC there. This PC notices by itself."),
@@ -392,6 +400,11 @@ impl Window {
                 });
             });
         }
+        for m in &s.link.members {
+            if let Some(text) = super::about::other_version(m.version.as_deref()) {
+                super::settings::note(ui, &format!("{} {text}", m.name));
+            }
+        }
         let r = ui.button("Add a PC");
         self.mark("settings add pc", r.rect);
         if r.clicked() {
@@ -448,4 +461,16 @@ impl Window {
 
 fn small(ui: &mut Ui, text: &str) -> egui::Response {
     ui.label(RichText::new(text).font(body(14.0)).color(STRIP.muted))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn there_is_nothing_to_retype_when_no_code_is_shown() {
+        assert!(refusal(Refusal::Wrong, "RADIO-PC").contains("retype"));
+        assert_eq!(no_longer(Refusal::Wrong, "RADIO-PC"), "That code is no longer valid. Click Add a PC on RADIO-PC for a new one.");
+        assert_eq!(no_longer(Refusal::Dead, "RADIO-PC"), refusal(Refusal::Dead, "RADIO-PC"));
+    }
 }

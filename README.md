@@ -24,6 +24,7 @@ sound between them over your home network.
   arm it.
 - **Save a board per activity**, for example one for FT8 and one for voice.
 - **See what your virtual cables are doing**, and which name to pick in the other program.
+- **Hear about new versions**, and update with one click. You can turn that off.
 
 The same small program runs on both PCs. There is nothing to install.
 
@@ -35,8 +36,8 @@ The same small program runs on both PCs. There is nothing to install.
 
 ## Start in five steps
 
-1. Download `shackpatch.exe` from the [Releases page](https://github.com/maferick/shackpatch/releases), put it on both PCs and
-   double-click it.
+1. Download `shackpatch.exe` from the [Releases page](https://github.com/maferick/shackpatch/releases), put it in a
+   folder like Documents on both PCs, and double-click it.
 2. Windows may say it does not know the program: choose **More info**, then **Run anyway**. It
    also asks whether the program may use the network. Allow it on **private** networks, on both PCs.
 3. Pair them, once: click **Start a station** on one PC and then **Add a PC**. Type the code it shows
@@ -56,6 +57,9 @@ This is an early version. Read this before you connect a transmitter.
 - **Only PCs you paired can link**, and everything between them is encrypted. That part has not been
   checked by a security professional. [Security](docs/security.md) says what it does and does not
   protect.
+- **Updating from within the program is new.** It has been tested with a pretend release, not yet
+  with a real one. The program has no separate signature: [Security](docs/security.md#updates)
+  explains what that means.
 - **The transmit switch only holds back sound from ShackPatch.** It does not key your radio or stop
   it from being keyed, and other programs can still play to the same output.
   See [The transmitter switch](docs/transmitter.md).
@@ -73,5 +77,5 @@ This is an early version. Read this before you connect a transmitter.
 
 ## Licence
 
-[MIT](LICENSE). The typeface is Barlow Semi Condensed (SIL Open Font License) and the icons are
-Phosphor (MIT).
+[MIT](LICENSE). ShackPatch is built with the work of many others, listed with their licences in
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) and in the program, under Settings, About.

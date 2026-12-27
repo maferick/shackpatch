@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 
 use egui_phosphor::regular as icon;
 use shackpatch::link::Status;
+use shackpatch::wire::Age;
 
 use super::Snapshot;
 use crate::app::board::{State, Why};
@@ -339,6 +340,12 @@ impl Snapshot {
             Status::Linked => ("Linked, network steady".into(), Mood::Good),
             Status::NoPeer if self.link.station.is_none() => ("Not paired yet".into(), Mood::Bad),
             Status::NoPeer => ("No other PC in this station yet".into(), Mood::Bad),
+            Status::Looking | Status::OtherKey if self.link.other_age == Age::Newer => {
+                (format!("{peer} runs a newer ShackPatch than this PC"), Mood::Bad)
+            }
+            Status::Looking | Status::OtherKey if self.link.other_age == Age::Older => {
+                (format!("{peer} runs an older ShackPatch than this PC"), Mood::Bad)
+            }
             Status::Looking => (format!("Looking for {peer}…"), Mood::Bad),
             Status::OtherKey => (format!("{peer} is on, but not in this station"), Mood::Bad),
             Status::ShowsAnother => (format!("{peer} is linked, but has another PC on its board"), Mood::Bad),

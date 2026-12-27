@@ -163,7 +163,7 @@ impl Snapshot {
 
 impl Window {
     /// In a test it only says what it would open.
-    fn open_outside(&mut self, what: &str) {
+    pub fn open_outside(&mut self, what: &str) {
         if self.test {
             println!("would open {what}");
         } else if let Err(e) = crate::app::open(what) {
@@ -281,6 +281,7 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use shackpatch::link::Status;
+    use shackpatch::wire::Age;
 
     use super::*;
     use crate::app::board::LinkView;
@@ -306,6 +307,7 @@ mod tests {
                 status: Status::NoPeer,
                 other: None,
                 members: vec![],
+                other_age: Age::Same,
                 found: vec![],
                 lines: vec![],
                 adding: None,
@@ -322,6 +324,8 @@ mod tests {
             minutes_up: 0,
             firewall: None,
             problems: vec![],
+            newer: None,
+            update: Default::default(),
         }
     }
 
@@ -364,5 +368,16 @@ mod tests {
         s = pc(&["A"], vec![(Source::Capture("CABLE-A Output (VB-Audio Cable A)".into()), tx.clone())]);
         s.config.devices.entry(tx.key()).or_default().transmit = true;
         assert!(story(&s).contains("They go on air when Speakers is armed."));
+    }
+    #[test]
+    fn the_strip_says_which_pc_has_the_older_shackpatch() {
+        let mut s = pc(&[], vec![]);
+        s.link.status = Status::Looking;
+        s.link.other_age = Age::Newer;
+        assert_eq!(s.line_text().0, "the other PC runs a newer ShackPatch than this PC");
+        s.link.other_age = Age::Older;
+        assert_eq!(s.line_text().0, "the other PC runs an older ShackPatch than this PC");
+        s.link.other_age = Age::Same;
+        assert_eq!(s.line_text().0, "Looking for the other PC…");
     }
 }

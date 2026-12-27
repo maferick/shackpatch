@@ -33,6 +33,11 @@ afterwards.
   that runs under your own account can open it.
 - **The sound outside ShackPatch**: virtual cables, other programs, the radio.
 
+**Updates** come from the project's page on GitHub, over a secure connection that Windows checks, and
+have to match the checksum that GitHub gives. There is no separate signature by the maker. So
+whoever controls that GitHub account controls what an update contains. Nothing is installed without
+your click, and you can turn the daily check off. More [below](#updates).
+
 **If a PC is lost, or should not belong any more**, click **New station key** in the settings of a PC
 that stays, and add the others again. Just taking a PC off the list would not help, because it would
 still know the old key. **Leave this station** makes a PC forget its own key.
@@ -100,7 +105,7 @@ key as pre-shared key and `ShackPatch 2 session` as prologue.
   the window (more than about 4000 back), is dropped before decryption. The window only moves after
   the tag proves right.
 - Inside, one byte tells sound (2) from messages (1). Messages are JSON: the twice-a-second state,
-  which holds the PC's name, its lines and their names, and a goodbye.
+  which holds the PC's name and program version, its lines and their names, and a goodbye.
 - Sound is not compressed, so packet size does not depend on what is said. When it is sent does.
 
 An address is only believed when a message with a valid tag came from it.
@@ -135,6 +140,25 @@ claims the id of a member, that address gets a session start, which only a holde
 can read or answer.
 
 Messages of version 0.1 (`SHKC`) are read for the name, to say that an older version is nearby.
+
+### Updates
+
+- **Asking**: once a day at most, `GET https://api.github.com/repos/maferick/shackpatch/releases/latest`
+  with `User-Agent: ShackPatch/<version>`. No cookies, no sign-in, no ids. GitHub does see the
+  internet address it comes from. Drafts and pre-releases do not count.
+- **Connection**: Windows' own WinHTTP, with its certificates and proxy settings. HTTPS only.
+  Redirects are followed only to `github.com` and `githubusercontent.com` and hosts below those.
+- **What is used of the answer**: version number, size and SHA-256. ShackPatch makes the addresses
+  itself from the version number, and shows no text from GitHub.
+- **Installing**: the size and SHA-256 must match, and the program must tell the right version when
+  asked. Then it takes the place of the old one in a single step. The old one is kept until the
+  new one shows its window, and comes back if that does not happen within a minute.
+- **Not covered**: the checksum comes from the same place as the program, so it protects against
+  damage and not against whoever can publish a release. An update is not checked again by
+  Windows SmartScreen, as a download in a browser is. Other programs under your own account can
+  replace `shackpatch.exe` at any time, with or without this.
+- If the PC goes off in the seconds after a new version was put in place that then turns out not to
+  start, the old one is still there as `shackpatch.old.exe`.
 
 ### Known limits
 

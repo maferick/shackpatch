@@ -47,7 +47,9 @@ struct Routes {
 /// and picks up news only when nobody is busy with it.
 #[derive(Default)]
 pub struct Net {
-    socket: RwLock<Option<UdpSocket>>,
+    /// Shared and not cloned: programs that this one starts would inherit a clone, and an update
+    /// could then never open the port again.
+    socket: RwLock<Option<Arc<UdpSocket>>>,
     /// Where audio goes, and how it is protected on the way. None while not linked.
     target: RwLock<Option<(Arc<Session>, SocketAddr)>>,
     /// For the receive thread, which owns the feeds.
@@ -134,6 +136,11 @@ impl Net {
         }
     }
 
+    /// Leaves the port to whoever wants it next.
+    pub fn close(&self) {
+        *self.socket.write().unwrap() = None;
+    }
+
     pub fn send_byes(&self, board: &Board, why: Goodbye) {
         let byes = board.link.lock().unwrap().byes(why);
         self.send_all(byes);
@@ -163,7 +170,7 @@ const MAX_OPEN_POST: usize = 64;
 /// Keeps the socket open on the chosen port and handles everything that arrives.
 pub fn receive(board: &Arc<Board>) {
     use_audio_priority();
-    let mut current: Option<(UdpSocket, IpAddr, u16)> = None;
+    let mut current: Option<(Arc<UdpSocket>, IpAddr, u16)> = None;
     let (mut buf, mut plain) = (vec![0u8; 65_536], vec![0u8; 65_536]);
     let mut stalls = Stalls::new("receive (time per packet)");
     let (mut feeds, mut routes) = (vec![], Routes::default());
@@ -191,10 +198,9 @@ pub fn receive(board: &Arc<Board>) {
         if current.as_ref().is_none_or(|(_, o, p)| (*o, *p) != (on, port)) {
             *board.net.socket.write().unwrap() = None;
             current = None;
-            let opened = listen(on, port).and_then(|s| Ok((s.try_clone()?, s)));
-            let error = match opened {
-                Ok((copy, s)) => {
-                    *board.net.socket.write().unwrap() = Some(copy);
+            let error = match listen(on, port).map(Arc::new) {
+                Ok(s) => {
+                    *board.net.socket.write().unwrap() = Some(s.clone());
                     current = Some((s, on, port));
                     None
                 }

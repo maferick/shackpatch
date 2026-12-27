@@ -110,10 +110,17 @@ impl Window {
                 self.draft.autostart = autostart::is_on();
             }
 
+            title(ui, "New versions");
+            self.update_settings(ui, s);
+
             ui.add_space(14.0);
             let r = egui::CollapsingHeader::new(RichText::new("Advanced").font(strong(15.0)))
                 .show(ui, |ui| self.advanced(ui, s));
             self.mark("advanced", r.header_response.rect);
+
+            title(ui, "About");
+            self.about(ui);
+            ui.add_space(8.0);
         });
     }
 

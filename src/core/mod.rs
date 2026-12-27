@@ -7,6 +7,7 @@ pub mod link;
 pub mod packet;
 pub mod packetizer;
 pub mod pairing;
+pub mod release;
 pub mod resample;
 pub mod secure;
 pub mod seq;

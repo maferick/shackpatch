@@ -5,6 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::release::Version;
 use crate::wire::tidy;
 
 /// First byte of a sealed message.
@@ -61,6 +62,9 @@ pub enum Message {
         /// Labels of lines that are only on hold, because the sender switched to another board.
         #[serde(default)]
         resting: Vec<String>,
+        /// Version of the program there. Empty if it is from before this field.
+        #[serde(default)]
+        version: String,
     },
     Bye { why: Goodbye },
 }
@@ -74,8 +78,13 @@ impl Message {
 
     pub fn decode(b: &[u8]) -> Option<Message> {
         let mut m: Message = serde_json::from_slice(b.strip_prefix(&[CONTROL])?).ok()?;
-        if let Message::Hello { name, lines, resting, .. } = &mut m {
+        if let Message::Hello { name, lines, resting, version, .. } = &mut m {
             tidy(name);
+            tidy(version);
+            // Only a real version number gets shown.
+            if Version::parse(version).is_none() {
+                version.clear();
+            }
             lines.truncate(MAX_LINES);
             for l in lines {
                 tidy(&mut l.label);
@@ -105,10 +114,17 @@ mod tests {
                 color: Some(2),
             }],
             resting: vec!["Microphone".into()],
+            version: "0.2.0".into(),
         };
         assert_eq!(Message::decode(&m.encode()), Some(m));
         let newer = b"\x01{\"type\":\"bye\",\"why\":\"leaving\",\"extra\":5}";
         assert_eq!(Message::decode(newer), Some(Message::Bye { why: Goodbye::Leaving }));
+        // From before the version was in it, and with a version that is none.
+        for (extra, seen) in [("", ""), (",\"version\":\"0.10.1\"", "0.10.1"), (",\"version\":\"<b>1\"", "")] {
+            let old = format!("\x01{{\"type\":\"hello\",\"name\":\"A\",\"hears\":true,\"shows\":false,\"lines\":[]{extra}}}");
+            let Some(Message::Hello { version, name, .. }) = Message::decode(old.as_bytes()) else { panic!() };
+            assert_eq!((name.as_str(), version.as_str()), ("A", seen));
+        }
         assert!(Message::decode(b"\x02{}").is_none() && Message::decode(b"").is_none());
     }
 }

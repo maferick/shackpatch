@@ -205,7 +205,7 @@ fn forge(tape: Tape, a: SocketAddr) {
     let start = link.tick(1_000_000_000_000).remove(0).1;
     if let Some(Event::Send(_, answer)) = twin.on_greeting(Kind::Start, &start[HEAD..], a, 0).pop() {
         link.on_greeting(Kind::Answer, &answer[HEAD..], a, 0);
-        let hello = Message::Hello { name: "EVIL".into(), hears: true, shows: true, lines: vec![Line { label: "Evil".into(), stream: 7, ..Line::default() }], resting: vec![] };
+        let hello = Message::Hello { name: "EVIL".into(), hears: true, shows: true, lines: vec![Line { label: "Evil".into(), stream: 7, ..Line::default() }], resting: vec![], version: String::new() };
         let session = &link.sessions()[0];
         said("sealed with another key", (0..50).map(|_| {
             let mut d = seal(session, &hello).unwrap();

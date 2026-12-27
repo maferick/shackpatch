@@ -1,0 +1,68 @@
+# Makes a draft release from a tag like v0.2.0. A person looks at the draft and publishes it: only
+# then do the ShackPatch programs out there see it. docs/for-developers.md has the steps.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      # No build cache here: everything in a release is built from this commit.
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Get the newest Rust
+        run: rustup update stable --no-self-update; rustup default stable
+      - name: Check that the tag is the version in Cargo.toml
+        shell: pwsh
+        run: |
+          $package = (cargo metadata --no-deps --locked --format-version 1 | ConvertFrom-Json).packages[0]
+          if ("v" + $package.version -cne $env:GITHUB_REF_NAME) {
+            throw "The tag is $env:GITHUB_REF_NAME, but Cargo.toml says $($package.version)."
+          }
+      - name: Check the notices about other people's work
+        run: python tools/notices.py --check
+      - name: Test
+        run: cargo test --release --locked
+      - name: Build
+        shell: pwsh
+        run: |
+          powershell -File tools/release.ps1
+          if ($LASTEXITCODE) { throw 'The build failed.' }
+          Copy-Item THIRD-PARTY-NOTICES.md dist
+          $sum = (Get-FileHash dist/shackpatch.exe).Hash.ToLower()
+          [IO.File]::WriteAllText("$PWD/dist/SHA256SUMS.txt", "$sum  shackpatch.exe`n")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: |
+            dist/shackpatch.exe
+            dist/SHA256SUMS.txt
+            dist/THIRD-PARTY-NOTICES.md
+          if-no-files-found: error
+
+  # The only job that may write, and it runs nothing but this.
+  draft:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+      - name: Check the program and make the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          sha256sum --check SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
+            --title "ShackPatch ${GITHUB_REF_NAME#v}" --generate-notes \
+            shackpatch.exe SHA256SUMS.txt THIRD-PARTY-NOTICES.md
