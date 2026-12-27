@@ -340,12 +340,12 @@ impl Window {
     }
 
     /// When another PC changed the board, whatever the user was doing with the old one is over.
-    pub fn follow_station(&mut self, ui: &Ui) {
+    pub fn follow_station(&mut self, ctx: &egui::Context) {
         let n = self.board.switches_there();
         if n != self.switches {
             self.switches = n;
             (self.held, self.open, self.naming) = (None, None, None);
-            egui::Popup::close_all(ui.ctx());
+            egui::Popup::close_all(ctx);
         }
     }
 

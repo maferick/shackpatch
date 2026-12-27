@@ -16,8 +16,15 @@
 //! size 1040 860             window size
 //! scroll -400              turn the wheel where the pointer is; less than 0 goes down
 //! minimize                 as with the button in the title bar; restore brings it back
-//! close
+//! x                        as with the X of the window: usually it goes to the clock
+//! tray open                click on the icon by the clock. Or: tray safe, tray quit, tray log off
+//! close                    ends the program
 //! ```
+//!
+//! `tray` sends this program the messages that Windows sends, without going through the taskbar.
+//! For `until`: `icon:Alone`, `icon:Linked`, `icon:Look` and `icon:Armed` say which picture is there,
+//! and `window:hidden` or `window:open` how the window is. The window that explains the icon has
+//! `away:ok` and `away:quit`. In the settings: `keep running`.
 //!
 //! Named parts for boards: `boards` opens the menu. In it: `board:<name>`, `share board` (the tick for
 //! the whole station), `new board`, `rename board`, `delete board`, and while naming `board name`,
@@ -53,6 +60,8 @@ enum Step {
     Scroll(f32),
     Report(String),
     Minimize(bool),
+    X,
+    Tray(String),
     Close,
 }
 
@@ -66,6 +75,10 @@ pub struct Script {
     waiting_since: Option<Instant>,
     pointer: Pos2,
     path: PathBuf,
+    /// The program should end now.
+    pub ends: bool,
+    /// Something to do with the icon by the clock.
+    pub tray: Option<String>,
     /// Why the script stopped early.
     pub failed: Arc<Mutex<Option<String>>>,
 }
@@ -133,6 +146,11 @@ impl Script {
                 "report" => s.steps.push_back(Step::Report(rest.into())),
                 "minimize" => s.steps.push_back(Step::Minimize(true)),
                 "restore" => s.steps.push_back(Step::Minimize(false)),
+                "x" => s.steps.push_back(Step::X),
+                "tray" => {
+                    s.steps.push_back(Step::Tray(rest.into()));
+                    s.steps.push_back(Step::Wait(Duration::from_millis(500)));
+                }
                 "close" => s.steps.push_back(Step::Close),
                 _ => bail!("unknown script step: {line}"),
             }
@@ -164,7 +182,8 @@ impl Script {
         log(&self.path, &why);
         *self.failed.lock().unwrap() = Some(why);
         self.steps.clear();
-        ctx.send_viewport_cmd(ViewportCommand::Close);
+        self.ends = true;
+        ctx.request_repaint();
     }
 
     /// Runs at most one step per frame.
@@ -236,7 +255,9 @@ impl Script {
             }),
             Some(Step::Report(title)) => self.report = Some(title),
             Some(Step::Minimize(down)) => ctx.send_viewport_cmd(ViewportCommand::Minimized(down)),
-            Some(Step::Close) => ctx.send_viewport_cmd(ViewportCommand::Close),
+            Some(Step::X) => ctx.send_viewport_cmd(ViewportCommand::Close),
+            Some(Step::Tray(what)) => self.tray = Some(what),
+            Some(Step::Close) => self.ends = true,
         }
         self.waiting_since = None;
         self.steps.pop_front();

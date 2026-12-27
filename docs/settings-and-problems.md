@@ -12,7 +12,7 @@ What each setting means, and the problems people run into most.
 | Sound to the other PCs | Whether everything is sent twice. See below                          |
 | Cables on this PC     | The virtual cables, what each is used for, and whether you need one  |
 | Windows Firewall      | Whether other PCs can get in, with a button to allow it              |
-| Starting up           | **Start with Windows**, off unless you turn it on                    |
+| Starting up           | **Start with Windows**, off unless you turn it on. What closing the window does. See below |
 | New versions          | Whether to look for one every day. See below                         |
 | Advanced: Buffer      | Sound held in reserve, 40 ms normally. Raise it if sound drops out   |
 | Advanced: Port        | 47000 normally                                                       |
@@ -40,6 +40,27 @@ What each setting means, and the problems people run into most.
 - A PC that **leaves** keeps its cords. The boards of the station become boards of its own.
 
 [Station boards](getting-started.md#one-click-for-all-pcs) explains how one click switches all PCs.
+
+## Closing the window
+
+The X closes the window, not ShackPatch. The sound goes on, and ShackPatch is an icon by the clock. **Click the
+icon** to open the window again. **Right-click it** and choose **Quit ShackPatch** to stop. That makes the
+transmitter safe first.
+
+| Icon | It means |
+|------|----------|
+| ![A brass ring with a blue plug](images/icon-linked.png) | Linked. Point at the icon to see to which PCs |
+| ![A yellow triangle](images/icon-look.png) | Look: a PC you need is not there, or the transmitter went safe by itself |
+| ![A red square with TX](images/icon-armed.png) | **The transmitter is armed.** Right-click to make it safe |
+| ![An empty ring](images/icon-alone.png) | Not in a station, or no other PC in it yet |
+
+- **No icon?** Windows hides new icons. Click the small arrow **^** next to the clock, and drag the icon from
+  there to the taskbar. Do this on the PC with the radio, so that you always see the red TX.
+- **Cannot find the window?** Start ShackPatch again. That brings up the one that is running.
+- With no station and no cords there is nothing to keep running, and the X stops ShackPatch.
+- If you want the X to stop it always, turn off **Keep running when the window is closed**.
+- **Start with Windows** starts ShackPatch as the icon, without the window. The cords work right away, and the
+  transmitter is safe.
 
 ## Send everything twice
 
@@ -84,7 +105,7 @@ it cannot, download the new `shackpatch.exe` yourself and put it over the old on
 
 ## If something does not work
 
-- **A PC is not found.** Both PCs must be on the same network and have ShackPatch open. Check
+- **A PC is not found.** Both PCs must be on the same network with ShackPatch running. Check
   the firewall line in Settings on both. Otherwise fill in that PC's address under Advanced.
 - **"... cannot hear this PC"**: the firewall on that other PC is in the way.
 - **"... is on, but not in this station"**: it left, or one of the two has a new station key. Add it

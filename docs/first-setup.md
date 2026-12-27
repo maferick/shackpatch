@@ -141,7 +141,7 @@ station**, and click **Save**.
 
 ![The new board FT8, for the whole station](images/setup-11-save.png)
 
-Both PCs are now on the board FT8, each with its own cords. ShackPatch remembers them when it is closed. If you
+Both PCs are now on the board FT8, each with its own cords. ShackPatch remembers them when it stops. If you
 make another board later, for voice perhaps, one click on **FT8** on either PC brings all of this back.
 
 ## 9. On the air
@@ -163,13 +163,16 @@ Now you can answer somebody from DESK-PC.
 - **Arming is always done by hand, at RADIO-PC.** The switch goes back to safe when ShackPatch starts, when the
   board changes, and within ten seconds after WSJT-X or DESK-PC is off.
 - **Click Transmit, armed when you stop.** That makes it safe again.
+- **You can close the window on both PCs.** ShackPatch keeps running as an icon by the clock. On RADIO-PC it is a
+  red TX while the transmitter is armed. Right-click the icon to quit.
+  [More about the icon](settings-and-problems.md#closing-the-window)
 - The switch only holds back sound from ShackPatch. [The transmitter switch](transmitter.md) says what it does
   not do. With VOX, every sound that Windows plays to the interface goes on the air, so keep the default output
   of RADIO-PC on its own speakers.
 
 ## If it does not work
 
-- **DESK-PC does not ask for the code.** Both PCs must be on the same network, with ShackPatch open. Look under
+- **DESK-PC does not ask for the code.** Both PCs must be on the same network, with ShackPatch running. Look under
   **Windows Firewall** in **Settings** on both.
 - **"Nothing listens yet" does not go away.** WSJT-X is set to another input. It must be **CABLE Output**, not
   CABLE Input.

@@ -423,6 +423,10 @@ pub struct Config {
     pub port: u16,
     pub buffer_ms: u32,
     pub look: Look,
+    /// Closing the window leaves the program running, as an icon by the clock.
+    pub keep_running: bool,
+    /// The user knows about that icon.
+    pub told_tray: bool,
     /// The user has finished choosing which devices to show.
     pub chosen: bool,
     /// Never empty after `load` or `default`.
@@ -472,6 +476,8 @@ impl Default for Config {
             port: DEFAULT_PORT,
             buffer_ms: 40,
             look: Look::Windows,
+            keep_running: true,
+            told_tray: false,
             chosen: false,
             boards: vec![SavedBoard { name: FIRST_BOARD.into(), ..SavedBoard::default() }],
             board: 0,

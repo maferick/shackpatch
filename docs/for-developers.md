@@ -56,11 +56,13 @@ instead.
                 transmit (the safe and armed gate), cables (which devices are one
                 virtual cable, who uses it, and which programs run), stalls (how late the audio threads run),
                 secret (the station key in the settings), net, devices, input, config,
-                update (looks for a newer version and installs it), http, firewall, autostart, and
-                the send and recv commands
+                update (looks for a newer version and installs it), http, firewall, autostart,
+                tray (the icon by the clock) and tray_icon (what it looks like), single (one running
+                copy per settings file), and the send and recv commands
     src/gui/    the window: panel (the board), rows (what is on it and what it says), details
                 (the small panels), cables (what it says about them), station (pairing),
-                about (also newer versions), settings, theme, script
+                about (also newer versions), settings, away (what the X does), theme,
+                script
     tools/      release.ps1 builds the program to give away; analyse_wav.py checks a recorded tone;
                 bad_network.py loses and delays packets; outsider.rs attacks two running copies;
                 feed.rs is a pretend GitHub; notices.py lists other people's work
@@ -70,6 +72,11 @@ the window or the housekeeping holds. The window draws itself only when somethin
 most ten times a second and four behind other windows, because on a PC
 without a graphics card drawing takes so much processor time that the sound suffers. `report` in a
 test script prints frames per second, processor use and how late each audio thread ran.
+
+The program goes on without its window. While that is minimized only `App::logic` runs, and while it is hidden
+nothing is drawn, so nothing that matters may depend on `App::ui`. The icon by the clock has a thread of its own,
+with a hidden window that also hears from Windows when the user logs off. ShackPatch then makes the
+transmitters safe, saves and ends.
 
 ## Build
 
@@ -94,13 +101,13 @@ linker (260 characters). Move the project or set `CARGO_TARGET_DIR` to a short p
 2. If a crate was added or updated, run `python tools/notices.py`. It writes
    `THIRD-PARTY-NOTICES.md` again, and stops at a licence that is not on its list. A test fails if you
    forget.
-3. Commit, and push a tag with the same version: `git tag v0.5.2`, `git push origin v0.5.2`.
+3. Commit, and push a tag with the same version: `git tag v0.6.0`, `git push origin v0.6.0`.
 4. The workflow `release.yml` tests, builds, and makes a **draft** release. Download its
    `shackpatch.exe` and try it. Write what is new.
 5. Publish the draft, **not** as a pre-release, and leave **Set as the latest release** on. From then
    on running copies find it. They ignore drafts and pre-releases.
 
-A tag must look like `v0.5.2` and the program must be called `shackpatch.exe`, or updating does not
+A tag must look like `v0.6.0` and the program must be called `shackpatch.exe`, or updating does not
 work. If you ever change the network format, raise the version in `wire.rs`, and keep the beacon as it
 is, so that both sides can say who is older.
 
@@ -132,7 +139,8 @@ arrives:
     cargo test --release real_program -- --ignored --nocapture
 
 For the window: `--config <file>` uses another settings file, so two can run on one PC (give them
-different ports). `--listen-on 127.0.0.1` keeps it off the network whatever the settings say.
+different ports). A second start with the same file shows the window of the first. `--in-tray` starts without the
+window; **Start with Windows** uses it. `--listen-on 127.0.0.1` keeps it off the network whatever the settings say.
 `--screenshot <png>` with `--screenshot-after-s <seconds>` and `--exit-after-screenshot` saves a
 picture.
 

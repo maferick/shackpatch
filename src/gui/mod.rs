@@ -1,6 +1,7 @@
 //! The window.
 
 mod about;
+mod away;
 mod cables;
 mod details;
 mod panel;
@@ -26,7 +27,8 @@ use crate::app::cables::Cables;
 use crate::app::config::{Config, Dest, Patch, Source};
 use crate::app::firewall::Verdict;
 use crate::app::update::{self, newer};
-use crate::app::{cpu_seconds, now_ns, stalls};
+use crate::app::tray::{self, Wish};
+use crate::app::{autostart, cpu_seconds, now_ns, single, stalls};
 use shackpatch::release::{Feed, Version};
 use details::{Naming, Open};
 use panel::Held;
@@ -38,6 +40,8 @@ use theme::*;
 
 pub struct Options {
     pub config: Option<PathBuf>,
+    /// Start as an icon by the clock.
+    pub in_tray: bool,
     pub listen_on: Option<IpAddr>,
     pub test: bool,
     pub screenshot: Option<PathBuf>,
@@ -74,6 +78,7 @@ struct Pace {
     last_ns: AtomicU64,
     /// The user is working in this window.
     in_front: AtomicBool,
+    hidden: AtomicBool,
 }
 
 impl Pace {
@@ -84,10 +89,23 @@ impl Pace {
 
     /// Asks for a frame because something changed: at most ten a second, four behind other windows.
     fn redraw(&self, ctx: &egui::Context) {
-        let pause = if self.in_front.load(Relaxed) { 100_000_000 } else { 250_000_000 };
+        let pause = match () {
+            _ if self.hidden() => 1_000_000_000,
+            _ if self.in_front.load(Relaxed) => 100_000_000,
+            _ => 250_000_000,
+        };
         let wait = (self.last_ns.load(Relaxed) + pause).saturating_sub(now_ns());
         // Without any delay egui draws two frames.
         ctx.request_repaint_after(Duration::from_nanos(wait.max(1_000_000)));
+    }
+
+    /// Only the icon by the clock is there.
+    fn hidden(&self) -> bool {
+        self.hidden.load(Relaxed)
+    }
+
+    fn hide(&self, yes: bool) {
+        self.hidden.store(yes, Relaxed);
     }
 }
 
@@ -95,7 +113,13 @@ pub struct Window {
     board: Arc<Board>,
     script: Script,
     test: bool,
+    /// Never takes the keyboard.
+    quiet: bool,
     settings_open: bool,
+    /// Says where the window goes.
+    explaining: bool,
+    /// The program is to end, whatever the window would do.
+    quitting: bool,
     notices_open: bool,
     /// Asked to update, and has to say that the sound may stop.
     sure_update: bool,
@@ -122,6 +146,8 @@ pub struct Window {
     message: Option<(String, Instant)>,
     start_note: Option<String>,
     frames: u64,
+    /// Like `frames`, but also counts when there was nothing to draw.
+    turns: u64,
     pace: Arc<Pace>,
     /// Frames, time and processor time at the last report.
     measured: (u64, Instant, f64),
@@ -334,6 +360,13 @@ impl Window {
         );
         stalls::report().iter().for_each(|l| println!("   {l}"));
         println!("   armed: {:?}, footer: {}", s.armed, s.summary().0);
+        let shown = self.board.tray.shown.lock().unwrap().clone();
+        println!(
+            "   by the clock: {}, {:?}. Window hidden: {}",
+            if self.board.tray.there() { "there" } else { "no icon" },
+            shown.map(|i| (i.mark, i.tip)),
+            self.pace.hidden()
+        );
     }
 }
 
@@ -342,18 +375,38 @@ impl eframe::App for Window {
         self.script.feed(ctx, input);
         // The frame that follows marks what it draws.
         self.script.targets.clear();
+        let icon = self.board.tray.shown.lock().unwrap().as_ref().map(|i| format!("icon:{:?}", i.mark));
+        let window = if self.pace.hidden() { "window:hidden" } else { "window:open" };
+        self.mark(window, egui::Rect::ZERO);
+        icon.iter().for_each(|i| self.mark(i, egui::Rect::ZERO));
+        if let Some(what) = self.script.tray.take()
+            && !self.board.tray.pretend(&what)
+        {
+            eprintln!("the icon has no \"{what}\"");
+        }
+    }
+
+    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.follow(ctx);
+        self.follow_station(ctx);
+        if let Some(title) = self.script.report.take() {
+            let s = Snapshot::take(&self.board, &self.start_note);
+            self.report(&s, &title);
+        }
+        // Changes ask for a frame of their own. This one is for messages that expire.
+        ctx.request_repaint_after(Duration::from_secs(1));
     }
 
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         self.frames += 1;
-        self.follow_update(ui);
-        self.follow_station(ui);
+        if self.pace.hidden() {
+            self.pace.drew(false);
+            return;
+        }
+        self.board.drew();
         let s = Snapshot::take(&self.board, &self.start_note);
         let pretend = s.config.test.as_ref().and_then(|t| t.in_front);
         self.pace.drew(pretend.unwrap_or_else(|| ui.input(|i| i.focused)));
-        if let Some(title) = self.script.report.take() {
-            self.report(&s, &title);
-        }
         let c = pal(ui.ctx());
         let bar = |fill, x, y| egui::Frame::new().fill(fill).inner_margin(egui::Margin::symmetric(x, y));
         egui::Panel::top("header")
@@ -383,8 +436,7 @@ impl eframe::App for Window {
                 self.panel(ui, &s);
             }
         });
-        // Changes ask for a frame of their own. This one is for messages that expire.
-        ui.ctx().request_repaint_after(Duration::from_secs(1));
+        self.explain(ui.ctx());
     }
 }
 
@@ -392,6 +444,11 @@ pub fn run(o: Options) -> Result<()> {
     let path = match &o.config {
         Some(p) => std::path::absolute(p)?,
         None => Config::default_path()?,
+    };
+    let key = single::key(&path);
+    let Some(claim) = single::claim(&key, !o.in_tray)? else {
+        println!("ShackPatch is already running with these settings.");
+        return Ok(());
     };
     let (config, start_note) = Config::load(&path, o.listen_on, o.test);
     let listen_on = o.listen_on.unwrap_or(config.listen_on);
@@ -417,6 +474,25 @@ pub fn run(o: Options) -> Result<()> {
     let look = config.look;
     crate::app::keep_pace();
     let (board, threads) = Board::start(path, config, listen_on, feed);
+    let icon = tray::start(&board, &key);
+    let end = |board: &Board| {
+        board.shut_down(threads);
+        board.tray.end(icon);
+        // The next program may use the settings now.
+        drop(claim);
+    };
+    // After an update there is something to say, and also when the settings were damaged.
+    if o.in_tray && !update::after_update() && start_note.is_none() {
+        board.updates.is_up();
+        if !o.test {
+            autostart::renew();
+        }
+        // The window is made when somebody wants it.
+        if board.tray.wait() == Wish::Quit {
+            end(&board);
+            return Ok(());
+        }
+    }
 
     let mut viewport = egui::ViewportBuilder::default();
     if quiet {
@@ -446,12 +522,17 @@ pub fn run(o: Options) -> Result<()> {
             let ctx = cc.egui_ctx.clone();
             let pace = Arc::new(Pace::default());
             let p = pace.clone();
+            let for_icon = cc.egui_ctx.clone();
+            let _ = for_window.tray.on_wish.set(Box::new(move || for_icon.request_repaint()));
             let _ = for_window.on_change.set(Box::new(move || p.redraw(&ctx)));
             Ok(Box::new(Window {
                 board: for_window,
                 script,
                 test: o.test,
+                quiet,
                 settings_open: false,
+                explaining: false,
+                quitting: false,
                 notices_open: false,
                 sure_update: false,
                 draft: Draft::default(),
@@ -474,12 +555,13 @@ pub fn run(o: Options) -> Result<()> {
                 message: None,
                 start_note,
                 frames: 0,
+                turns: 0,
                 pace,
                 measured: (0, Instant::now(), 0.0),
             }))
         }),
     );
-    board.shut_down(threads);
+    end(&board);
     result.map_err(|e| anyhow!("cannot open the window: {e}"))?;
     if let Err(e) = update::hand_over(&board) {
         if o.test {

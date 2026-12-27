@@ -2,7 +2,7 @@
 
 use std::sync::OnceLock;
 
-use eframe::egui::{Align, Label, Layout, RichText, ScrollArea, Ui, ViewportCommand, vec2};
+use eframe::egui::{Align, Context, Label, Layout, RichText, ScrollArea, Ui, vec2};
 use shackpatch::release::{self, PROJECT, Version};
 
 use super::settings::note;
@@ -237,17 +237,15 @@ impl Window {
         }
     }
 
-    /// Tells the board that the window works, and closes it when a new program is in place.
-    pub fn follow_update(&self, ui: &Ui) {
+    /// Says that the window works, and closes it when a new program is in place.
+    pub fn follow_update(&mut self, ctx: &Context) {
         // The first frames may still be waiting for the graphics card.
-        if self.frames == 5 {
-            self.board.updates.is_up();
-        } else if self.frames < 5 {
-            ui.ctx().request_repaint();
+        if self.turns == 5 {
+            self.is_up();
+        } else if self.turns < 5 {
+            ctx.request_repaint();
         }
-        if self.board.updates.closing.load(std::sync::atomic::Ordering::Relaxed) {
-            ui.ctx().send_viewport_cmd(ViewportCommand::Close);
-        }
+        self.quitting |= self.board.updates.closing.load(std::sync::atomic::Ordering::Relaxed);
     }
 }
 

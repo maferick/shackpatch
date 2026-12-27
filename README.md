@@ -30,6 +30,8 @@ sound between them over your home network.
   whole station, and one click on any PC puts all of them in the right setup.
 - **Take the sound of one program**, such as WSJT-X, without a virtual cable and without the pings of Windows.
 - **See what your virtual cables are doing**, and which name to pick in the other program.
+- **Close the window and it keeps running**, as an icon by the clock. The icon turns into a red TX while the
+  transmitter is armed.
 - **Hear about new versions**, and update with one click. You can turn that off.
 
 The same small program runs on every PC. There is nothing to install.

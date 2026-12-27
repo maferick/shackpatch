@@ -365,7 +365,7 @@ fn twice(board: &Board, config: &Config, to: &Dest) -> bool {
 /// The programs that something here wants the sound of.
 fn wanted_programs(board: &Board, config: &Config) -> BTreeSet<String> {
     let mut wanted = config.programs();
-    wanted.extend(board.watch.lock().unwrap().iter().filter_map(|s| s.program().map(String::from)));
+    wanted.extend(board.watched().iter().filter_map(|s| s.program().map(String::from)));
     wanted
 }
 
@@ -491,7 +491,7 @@ pub fn run(board: &Arc<Board>) {
         failed.retain(|p, _| patches.contains(p));
 
         // Lamps on show and cords that can run need their device open; nothing else does.
-        let mut listening: BTreeSet<Source> = board.watch.lock().unwrap().clone();
+        let mut listening: BTreeSet<Source> = board.watched();
         listening.retain(|s| is_there(s, &captures, &playbacks));
         let can_run = patches.iter().filter(|p| blocked(p, board, &captures, &playbacks).is_none());
         listening.extend(can_run.map(|p| p.from.clone()));

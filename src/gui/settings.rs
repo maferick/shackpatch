@@ -119,6 +119,8 @@ impl Window {
                 }
                 self.draft.autostart = autostart::is_on();
             }
+            note(ui, "It starts by the clock, without this window.");
+            self.closing_settings(ui, s.config.keep_running);
 
             title(ui, "New versions");
             self.update_settings(ui, s);

@@ -24,6 +24,9 @@ struct WindowArgs {
     /// Settings file to use instead of shackpatch.json next to the program.
     #[arg(long)]
     config: Option<PathBuf>,
+    /// Start as an icon by the clock, without the window. "Start with Windows" uses this.
+    #[arg(long)]
+    in_tray: bool,
     /// Use only the network interface with this address, whatever the settings say. 127.0.0.1 keeps
     /// ShackPatch off the network.
     #[arg(long)]
@@ -173,6 +176,7 @@ fn window(w: WindowArgs) -> anyhow::Result<()> {
     let (opengl, test) = (w.opengl, w.test);
     let result = gui::run(gui::Options {
         config: w.config,
+        in_tray: w.in_tray,
         listen_on: w.listen_on.or(test.then_some(std::net::Ipv4Addr::LOCALHOST.into())),
         test,
         screenshot: w.screenshot,
@@ -188,7 +192,8 @@ fn window(w: WindowArgs) -> anyhow::Result<()> {
     }
     if !opengl {
         let again = std::process::Command::new(std::env::current_exe()?)
-            .args(std::env::args_os().skip(1))
+            // Somebody was waiting for the window.
+            .args(std::env::args_os().skip(1).filter(|a| a != app::autostart::IN_TRAY))
             .arg("--opengl")
             .status()?;
         std::process::exit(again.code().unwrap_or(1));

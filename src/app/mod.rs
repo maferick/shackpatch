@@ -11,11 +11,14 @@ pub mod patching;
 pub mod program;
 pub mod recv;
 pub mod send;
+pub mod single;
 pub mod stalls;
 pub mod station_boards;
 pub mod secret;
 pub mod taps;
 pub mod transmit;
+pub mod tray;
+pub mod tray_icon;
 pub mod update;
 
 use std::sync::OnceLock;

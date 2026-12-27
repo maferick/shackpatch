@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -30,6 +30,7 @@ use super::firewall::{self, Verdict};
 use super::net::Net;
 use super::station_boards::News;
 use super::transmit::Transmitters;
+use super::tray::Tray;
 use super::update::{self, Updates};
 use super::{now_ns, patching, secret};
 
@@ -131,6 +132,11 @@ pub struct Board {
     transmitters: Transmitters,
     /// Sources whose level the window shows.
     pub watch: Mutex<BTreeSet<Source>>,
+    /// When the window was last drawn. Hidden or minimized, it is not.
+    drawn: AtomicU64,
+    /// What made a transmitter safe since then.
+    pub went_safe: Mutex<Option<String>>,
+    pub tray: Tray,
     undo: Mutex<Option<(Undo, String, Instant)>>,
     /// Cords that went because another PC pulled their line, in case it changes its mind.
     pulled_there: Mutex<Vec<(Patch, Instant)>>,
@@ -197,6 +203,9 @@ impl Board {
             sending: Mutex::default(),
             transmitters: Transmitters::default(),
             watch: Mutex::default(),
+            drawn: AtomicU64::new(0),
+            went_safe: Mutex::default(),
+            tray: Tray::default(),
             undo: Mutex::default(),
             pulled_there: Mutex::default(),
             switched_there: Mutex::default(),
@@ -232,6 +241,11 @@ impl Board {
     }
 
     pub fn shut_down(&self, threads: Vec<JoinHandle<()>>) {
+        if !self.armed().is_empty() {
+            self.disarm(|_| true, "");
+            // Until the sound card has faded out.
+            std::thread::sleep(Duration::from_millis(50));
+        }
         self.stop.store(true, Relaxed);
         self.wake();
         for t in threads {
@@ -290,6 +304,22 @@ impl Board {
             self.seen.lock().unwrap().save_error =
                 result.err().map(|e| format!("Your settings cannot be saved: {e:#}"));
         }
+    }
+
+    /// The user can see the window, or could a moment ago.
+    pub fn drew(&self) {
+        self.drawn.store(now_ns(), Relaxed);
+        *self.went_safe.lock().unwrap() = None;
+    }
+
+    /// Nobody can see the window. It draws itself at least once a second otherwise.
+    pub fn window_away(&self) -> bool {
+        now_ns().saturating_sub(self.drawn.load(Relaxed)) > 2_500_000_000
+    }
+
+    /// Sources whose level somebody can see. Inputs do not stay open for a hidden window.
+    pub fn watched(&self) -> BTreeSet<Source> {
+        if self.window_away() { BTreeSet::new() } else { self.watch.lock().unwrap().clone() }
     }
 
     /// Plugs a cable in. Err explains why these two cannot be connected.
@@ -494,6 +524,9 @@ impl Board {
         if !safe.is_empty() {
             text += &format!(" {} is safe again.", safe.join(" and "));
         }
+        if !safe.is_empty() {
+            *self.went_safe.lock().unwrap() = Some(text.trim().into());
+        }
         if !text.is_empty() {
             self.notices.lock().unwrap().push(text.trim().into());
         }
@@ -599,7 +632,9 @@ impl Board {
         let c = self.config().clone();
         for d in self.transmitters.disarm(which, &c) {
             if !why.is_empty() {
-                self.notices.lock().unwrap().push(format!("{} is safe again: {why}.", c.dest_title(&d)));
+                let text = format!("{} is safe again: {why}.", c.dest_title(&d));
+                self.notices.lock().unwrap().push(text.clone());
+                *self.went_safe.lock().unwrap() = Some(text);
             }
         }
     }
