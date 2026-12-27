@@ -1,6 +1,6 @@
 [package]
 name = "shackpatch"
-version = "0.5.1"
+version = "0.5.2"
 description = "A switchboard for sound between Windows PCs"
 license = "MIT"
 readme = "README.md"

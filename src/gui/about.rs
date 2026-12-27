@@ -14,6 +14,13 @@ use crate::app::update::{ARMED, Looked, Stage};
 /// Made by tools/notices.py.
 const NOTICES: &str = include_str!("../../THIRD-PARTY-NOTICES.md");
 
+/// The dedication: heading, text and site.
+const FOR: [&str; 3] = [
+    "For PA0BWL",
+    "ShackPatch was made for Wil, PA0BWL, on the air since 1971 and still chasing weak signals. From his son, PA0BWL junior. 73",
+    "pa0bwl.com",
+];
+
 /// The notices as plain lines, without the marks that make headings and links on GitHub.
 fn notices() -> &'static Vec<(String, bool)> {
     static LINES: OnceLock<Vec<(String, bool)>> = OnceLock::new();
@@ -76,6 +83,20 @@ impl Window {
         self.mark("notices", r.rect);
         if r.clicked() {
             self.notices_open = true;
+        }
+
+        let [heading, text, site] = FOR;
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(2.0);
+        let top = ui.label(RichText::new(heading).font(strong(15.0))).rect;
+        ui.add(Label::new(text).wrap());
+        let r = ui.button(site);
+        self.mark("tribute", top.union(r.rect));
+        self.mark("tribute page", r.rect);
+        let page = format!("https://{site}");
+        if r.on_hover_text(format!("Opens {page} in your browser.")).clicked() {
+            self.open_outside(&page);
         }
     }
 

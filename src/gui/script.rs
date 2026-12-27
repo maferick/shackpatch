@@ -26,6 +26,8 @@
 //!
 //! `programs` opens and closes the list of programs. A program in it is `src:Sound from WSJT-X`.
 //!
+//! At the end of the settings: `tribute` is the dedication, `tribute page` its link.
+//!
 //! After an update, the program goes on with `<script>.after.txt`.
 
 use std::collections::{HashMap, VecDeque};

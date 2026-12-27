@@ -87,3 +87,5 @@ This is an early version. Read this before you connect a transmitter.
 
 [MIT](LICENSE). ShackPatch is built with the work of many others, listed with their licences in
 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) and in the program, under Settings, About.
+
+ShackPatch is for [PA0BWL](https://pa0bwl.com), on the air since 1971. From his son, PA0BWL junior.

@@ -94,13 +94,13 @@ linker (260 characters). Move the project or set `CARGO_TARGET_DIR` to a short p
 2. If a crate was added or updated, run `python tools/notices.py`. It writes
    `THIRD-PARTY-NOTICES.md` again, and stops at a licence that is not on its list. A test fails if you
    forget.
-3. Commit, and push a tag with the same version: `git tag v0.5.1`, `git push origin v0.5.1`.
+3. Commit, and push a tag with the same version: `git tag v0.5.2`, `git push origin v0.5.2`.
 4. The workflow `release.yml` tests, builds, and makes a **draft** release. Download its
    `shackpatch.exe` and try it. Write what is new.
 5. Publish the draft, **not** as a pre-release, and leave **Set as the latest release** on. From then
    on running copies find it. They ignore drafts and pre-releases.
 
-A tag must look like `v0.5.1` and the program must be called `shackpatch.exe`, or updating does not
+A tag must look like `v0.5.2` and the program must be called `shackpatch.exe`, or updating does not
 work. If you ever change the network format, raise the version in `wire.rs`, and keep the beacon as it
 is, so that both sides can say who is older.
 
