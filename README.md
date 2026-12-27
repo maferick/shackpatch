@@ -1,7 +1,7 @@
 # ShackPatch
 
 [![Build](https://github.com/maferick/shackpatch/actions/workflows/build.yml/badge.svg)](https://github.com/maferick/shackpatch/actions/workflows/build.yml)
-[![Download](https://img.shields.io/github/v/release/maferick/shackpatch?include_prereleases&label=download)](https://github.com/maferick/shackpatch/releases)
+[![Download](https://img.shields.io/badge/download-latest%20version-2ea44f)](https://github.com/maferick/shackpatch/releases/latest)
 [![Windows 11](https://img.shields.io/badge/Windows-11-0078D4)](#what-you-need)
 [![Licence: MIT](https://img.shields.io/badge/licence-MIT-green)](LICENSE)
 
