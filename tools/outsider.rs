@@ -27,6 +27,7 @@ use shackpatch::packetizer::Packetizer;
 use shackpatch::pairing::{Join, Refusal, SavedMember, Welcome};
 use shackpatch::packet::MAX_PACKET;
 use shackpatch::secure::{OVERHEAD, StationKey};
+use shackpatch::shared::{Shared, Standing};
 use shackpatch::wire::{self, Age, Beacon, Datagram, HEAD, Kind};
 
 type Tape = Vec<(bool, Vec<u8>)>;
@@ -152,6 +153,14 @@ fn loud(stream: u32) -> Vec<u8> {
     out
 }
 
+/// A board that everybody should switch to, later than any other.
+fn evil_boards() -> Shared {
+    let mut boards = Shared::default();
+    boards.set("66", "EVIL", Standing::InUse, 1 << 52);
+    boards.pick_board("66", "outsider", 1 << 52);
+    boards
+}
+
 fn forge(tape: Tape, a: SocketAddr) {
     let s = socket(0);
     let sealed: Vec<&Vec<u8>> = tape
@@ -207,7 +216,7 @@ fn forge(tape: Tape, a: SocketAddr) {
     let start = link.tick(1_000_000_000_000).remove(0).1;
     if let Some(Event::Send(_, answer)) = twin.on_greeting(Kind::Start, &start[HEAD..], a, 0).pop() {
         link.on_greeting(Kind::Answer, &answer[HEAD..], a, 0);
-        let hello = Message::Hello { name: "EVIL".into(), hears: true, shows: true, lines: vec![Line { label: "Evil".into(), stream: 7, ..Line::default() }], resting: vec![], version: String::new() };
+        let hello = Message::Hello { name: "EVIL".into(), hears: true, shows: true, lines: vec![Line { label: "Evil".into(), stream: 7, ..Line::default() }], resting: vec![], version: String::new(), boards: evil_boards() };
         let session = &link.sessions()[0];
         said("sealed with another key", (0..50).map(|_| {
             let mut d = seal(session, &hello).unwrap();
@@ -276,7 +285,7 @@ fn flood(a: SocketAddr, code: &str, seconds: u64, per_second: u64) {
     }
     let session = link.sessions()[0].clone();
     let lines = vec![Line { label: "Noise".into(), stream: 7, ..Line::default() }];
-    let hello = Message::Hello { name: "GONE WILD".into(), hears: true, shows: true, lines, resting: vec![], version: "0.3.0".into() };
+    let hello = Message::Hello { name: "GONE WILD".into(), hears: true, shows: true, lines, resting: vec![], version: "0.3.0".into(), boards: Shared::default() };
     let sound = [&[SOUND], &loud(7)[..]].concat();
     let (start, mut n) = (Instant::now(), 0);
     while start.elapsed().as_secs() < seconds {

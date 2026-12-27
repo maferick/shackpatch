@@ -11,5 +11,7 @@ pub mod release;
 pub mod resample;
 pub mod secure;
 pub mod seq;
+pub mod shared;
 pub mod stats;
+pub mod twice;
 pub mod wire;

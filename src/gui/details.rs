@@ -1,12 +1,11 @@
 //! The small panels that open from a row or a cord, and the menu of boards.
 
-use eframe::egui::{self, Align2, Id, Pos2, RectAlign, Rect, RichText, Sense, Stroke, TextEdit, Ui, vec2};
+use eframe::egui::{self, Align, Align2, Id, Layout, Pos2, RectAlign, Rect, RichText, Sense, Stroke, TextEdit, Ui, vec2};
 use egui_phosphor::regular as icon;
 
 use super::rows::Mood;
 use super::theme::*;
 use super::{Snapshot, Window};
-use crate::app::board::Board;
 use crate::app::config::{COLORS, Channel, Dest, Patch, Source, split_name};
 
 #[derive(Clone, PartialEq)]
@@ -70,7 +69,8 @@ impl Window {
         popup.show(|ui| {
             ui.set_width(width);
             let height = ui.ctx().content_rect().height() - 40.0;
-            egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
+            // Without a least height it keeps the size from before "The numbers" were opened.
+            egui::ScrollArea::vertical().max_height(height).min_scrolled_height(height).show(ui, |ui| {
                 egui::Frame::new().inner_margin(6.0).show(ui, |ui| match &open {
                     Open::Input(x) => self.input_details(ui, s, x),
                     Open::Output(d) => self.output_details(ui, s, d),
@@ -242,24 +242,46 @@ impl Window {
     }
 
     pub fn board_menu(&mut self, ui: &mut Ui, s: &Snapshot) {
-        let current = &s.config.boards[s.config.board];
+        let current = s.config.board_now();
         let text = format!("Board: {}  {}", current.name, icon::CARET_DOWN);
         let r = ui.add(egui::Button::new(text).truncate());
         self.mark("boards", r.rect);
+        self.mark(&format!("using:{}", current.name), r.rect);
         let r = r.on_hover_text("A board is a set of cords. Switch to change them all at once.");
         if r.clicked() {
             self.naming = None;
         }
         egui::Popup::from_toggle_button_response(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-            ui.set_width(250.0);
+            ui.set_width(270.0);
             egui::Frame::new().inner_margin(4.0).show(ui, |ui| {
-                for (i, b) in s.config.boards.iter().enumerate() {
-                    self.board_choice(ui, i, &b.name, b.patches.len(), i == s.config.board);
+                let (mut shared, own): (Vec<_>, Vec<_>) = s.config.boards.iter().partition(|b| b.station.is_some());
+                shared.sort_by_key(|b| b.name.to_lowercase());
+                // Without a station there is only one kind, so nothing to tell apart.
+                let in_station = s.config.station.is_some();
+                for (title, boards) in [("For the whole station", shared), ("Only this PC", own)] {
+                    if in_station && !boards.is_empty() {
+                        small(ui, title);
+                    }
+                    for b in boards {
+                        self.board_choice(ui, &b.name, b.patches.len(), b.name == current.name);
+                    }
                 }
                 ui.separator();
                 if let Some(n) = self.naming {
-                    self.name_board(ui, n);
+                    self.name_board(ui, s, n);
                     return;
+                }
+                let shared = current.station.is_some();
+                if in_station {
+                    let mut on = shared;
+                    let r = ticks(ui, |ui| ui.checkbox(&mut on, format!("Use {} for the whole station", current.name)));
+                    self.mark("share board", r.rect);
+                    if r.changed() {
+                        if let Err(e) = self.board.share_board(on) {
+                            self.say(&e);
+                        }
+                    }
+                    small(ui, "Then every PC has a board with this name and its own cords on it. Pick it on one PC, and all switch.");
                 }
                 ui.horizontal(|ui| {
                     for (text, name, n) in [("Save as new", "new board", Naming::New), ("Rename", "rename board", Naming::Rename)] {
@@ -267,22 +289,54 @@ impl Window {
                         self.mark(name, r.rect);
                         if r.clicked() {
                             self.naming = Some(n);
+                            self.for_station = shared;
                             self.board_name = if n == Naming::Rename { current.name.clone() } else { String::new() };
                         }
                     }
                     let r = ui.add_enabled(s.config.boards.len() > 1, egui::Button::new("Delete"));
                     self.mark("delete board", r.rect);
+                    let r = if shared { r.on_hover_text("Deletes it on every PC of the station.") } else { r };
                     if r.clicked() {
                         self.board.delete_board();
                         ui.close();
                     }
                 });
-                small(ui, "Every change to the cords is kept on the board in use.");
+                small(ui, if shared { "Rename and Delete do the same on every PC." } else { "Every change to the cords is kept on the board in use." });
             });
         });
     }
 
-    fn board_choice(&mut self, ui: &mut Ui, i: usize, name: &str, cords: usize, current: bool) {
+    /// Says that the station uses another board, with the way back.
+    pub fn station_board_line(&mut self, ui: &mut Ui, s: &Snapshot) {
+        let Some(name) = s.config.astray() else { return };
+        super::notice(ui, |ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let r = ui.button(format!("Back to {name}"));
+                self.mark("back to station", r.rect);
+                if r.on_hover_text("Only this PC goes back. The others stay as they are.").clicked() {
+                    self.board.back_to_station();
+                    self.held = None;
+                    self.open = None;
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    let text = format!("The station uses the board {name}. This PC is on {}.", s.config.board_now().name);
+                    ui.add(egui::Label::new(text).wrap());
+                });
+            });
+        });
+    }
+
+    /// When another PC changed the board, whatever the user was doing with the old one is over.
+    pub fn follow_station(&mut self, ui: &Ui) {
+        let n = self.board.switches_there();
+        if n != self.switches {
+            self.switches = n;
+            (self.held, self.open, self.naming) = (None, None, None);
+            egui::Popup::close_all(ui.ctx());
+        }
+    }
+
+    fn board_choice(&mut self, ui: &mut Ui, name: &str, cords: usize, current: bool) {
         let c = pal(ui.ctx());
         let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
         self.mark(&format!("board:{name}"), rect);
@@ -298,26 +352,33 @@ impl Window {
         ui.painter().galley(rect.left_center() + vec2(30.0, -g.size().y / 2.0), g, c.ink);
         let count = if cords == 1 { "1 cord".into() } else { format!("{cords} cords") };
         ui.painter().text(rect.right_center() - vec2(8.0, 0.0), Align2::RIGHT_CENTER, count, body(13.0), c.muted);
-        if r.clicked() && !current {
-            self.board.switch_board(i);
+        if r.clicked() {
+            self.board.switch_board(name);
             self.held = None;
             self.open = None;
             ui.close();
         }
     }
 
-    fn name_board(&mut self, ui: &mut Ui, n: Naming) {
+    fn name_board(&mut self, ui: &mut Ui, s: &Snapshot, n: Naming) {
         ui.label(if n == Naming::New { "Name of the new board" } else { "New name for this board" });
-        let edit = TextEdit::singleline(&mut self.board_name).id(Id::unique("board name")).char_limit(30).hint_text("FT8");
+        let edit = TextEdit::singleline(&mut self.board_name).id(Id::unique("board name")).char_limit(shackpatch::shared::MAX_NAME).hint_text("FT8");
         let r = ui.add(edit.desired_width(f32::INFINITY));
         self.mark("board name", r.rect);
         let entered = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if n == Naming::New && s.config.station.is_some() {
+            let r = ticks(ui, |ui| ui.checkbox(&mut self.for_station, "For the whole station"));
+            self.mark("new for station", r.rect);
+        }
         ui.horizontal(|ui| {
             let r = ui.button(if n == Naming::New { "Save" } else { "Rename" });
             self.mark("save board", r.rect);
             if r.clicked() || entered {
-                let act = if n == Naming::New { Board::save_board_as } else { Board::rename_board };
-                match act(&self.board, &self.board_name) {
+                let done = match n {
+                    Naming::New => self.board.save_board_as(&self.board_name, self.for_station),
+                    Naming::Rename => self.board.rename_board(&self.board_name),
+                };
+                match done {
                     Ok(()) => {
                         self.naming = None;
                         ui.close();
@@ -330,7 +391,8 @@ impl Window {
             }
         });
         if n == Naming::New {
-            small(ui, "It starts with the cords that are in now.");
+            let all = self.for_station && s.config.station.is_some();
+            small(ui, if all { "It starts with the cords that are in now, on every PC. All PCs switch to it." } else { "It starts with the cords that are in now." });
         }
     }
 }

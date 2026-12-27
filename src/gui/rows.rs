@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 
 use egui_phosphor::regular as icon;
 use shackpatch::link::Status;
+use shackpatch::shared::knows_boards;
 use shackpatch::wire::Age;
 
 use super::Snapshot;
@@ -360,6 +361,11 @@ impl Snapshot {
         (text, mood)
     }
 
+    /// The station has boards, but the version on this PC does not know what they are.
+    fn keeps_own_board(&self, pc: &PcView) -> bool {
+        self.config.shared.boards().next().is_some() && pc.version.as_deref().is_some_and(|v| !knows_boards(v))
+    }
+
     /// The sentence on the strip about one PC.
     pub fn line_text(&self, pc: &PcView) -> (String, Mood) {
         let peer = &pc.name;
@@ -369,6 +375,10 @@ impl Snapshot {
         match pc.status {
             Status::Linked if self.config.patches().iter().filter(here).any(|p| self.patches.get(p).is_some_and(|v| v.trouble)) => {
                 ("Linked, but some of the sound is getting lost".into(), Mood::Bad)
+            }
+            Status::Linked if self.keeps_own_board(pc) => {
+                let theirs = pc.version.as_deref().filter(|v| !v.is_empty()).unwrap_or("0.2.0");
+                (format!("Update {peer}: {theirs} does not follow station boards"), Mood::Bad)
             }
             Status::Linked => ("Linked, network steady".into(), Mood::Good),
             Status::NotAMember if self.link.station.is_none() => ("Not paired yet".into(), off),

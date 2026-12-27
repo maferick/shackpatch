@@ -26,7 +26,8 @@ sound between them over your home network.
 - **Send several signals at once.** Left and right of one radio can travel as two separate lines.
 - **Keep the transmitter quiet until you say so.** The output to the radio stays silent until you
   arm it.
-- **Save a board per activity**, for example one for FT8 and one for voice.
+- **Save a board per activity**, for example one for FT8 and one for voice. Make it a board for the
+  whole station, and one click on any PC puts all of them in the right setup.
 - **See what your virtual cables are doing**, and which name to pick in the other program.
 - **Hear about new versions**, and update with one click. You can turn that off.
 
@@ -61,14 +62,14 @@ This is an early version. Read this before you connect a transmitter.
 - **Only PCs you paired can link**, and everything between them is encrypted. That part has not been
   checked by a security professional. [Security](docs/security.md) says what it does and does not
   protect.
-- **Updating from within the program is new.** It has been tested with a pretend release, not yet
-  with a real one. The program has no separate signature: [Security](docs/security.md#updates)
-  explains what that means.
+- **Updating from within the program is new.** The program has no separate signature:
+  [Security](docs/security.md#updates) explains what that means.
 - **The transmit switch only holds back sound from ShackPatch.** It does not key your radio or stop
   it from being keyed, and other programs can still play to the same output.
   See [The transmitter switch](docs/transmitter.md).
-- **The sound is not compressed**: 16-bit, 48 kHz, one channel per line, about 0.8 megabit per
-  second each. A line to three PCs counts three times.
+- **The sound is not compressed**: 16-bit, 48 kHz, one channel per line. Everything is sent twice, so
+  that sound lost on the way is filled in. That takes about 1.6 megabit per second per line, or half of
+  it if you turn that off. A line to three PCs counts three times.
 
 ## More to read
 

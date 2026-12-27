@@ -19,6 +19,11 @@
 //! close
 //! ```
 //!
+//! Named parts for boards: `boards` opens the menu. In it: `board:<name>`, `share board` (the tick for
+//! the whole station), `new board`, `rename board`, `delete board`, and while naming `board name`,
+//! `new for station` and `save board`. `using:<name>` is there while that board is in use.
+//! On the board: `back to station`. In the settings: `send twice`.
+//!
 //! After an update, the program goes on with `<script>.after.txt`.
 
 use std::collections::{HashMap, VecDeque};

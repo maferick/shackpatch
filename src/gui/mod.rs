@@ -107,6 +107,10 @@ pub struct Window {
     alias: String,
     naming: Option<Naming>,
     board_name: String,
+    /// The new board is for the whole station.
+    for_station: bool,
+    /// See `Board::switches_there`.
+    switches: u64,
     doing: Doing,
     /// Lamps for every input while the user is choosing.
     listen: bool,
@@ -206,6 +210,7 @@ impl Window {
                 });
             });
         }
+        self.station_board_line(ui, s);
         self.update_line(ui, s);
     }
 
@@ -273,10 +278,15 @@ impl Window {
     /// Prints what the window shows, for tests.
     fn report(&mut self, s: &Snapshot, title: &str) {
         println!("== {} {title}", s.config.display_name());
-        println!("   board {:?}", s.config.boards[s.config.board].name);
+        println!("   board {:?}, the station uses {:?}", s.config.board_now().name, s.config.shared.current().map(|b| &b.name));
+        for b in &s.config.boards {
+            println!("   has {:?} {} with {} cords", b.name, if b.station.is_some() { "of the station" } else { "of its own" }, b.patches.len());
+        }
+        println!("   says {:?}", self.message.as_ref().map(|m| &m.0));
         s.report_station();
         s.report_updates();
-        println!("   refused {} datagrams", self.board.net.refused.load(Relaxed));
+        let net = &self.board.net;
+        println!("   refused {} datagrams, lost {} on purpose", net.refused.load(Relaxed), net.lost.load(Relaxed));
         for pc in s.link.pcs() {
             println!("   line to {:?}: {}", pc.name, s.line_text(pc).0);
             for r in s.incoming(pc) {
@@ -332,6 +342,7 @@ impl eframe::App for Window {
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         self.frames += 1;
         self.follow_update(ui);
+        self.follow_station(ui);
         let s = Snapshot::take(&self.board, &self.start_note);
         let pretend = s.config.test.as_ref().and_then(|t| t.in_front);
         self.pace.drew(pretend.unwrap_or_else(|| ui.input(|i| i.focused)));
@@ -444,6 +455,8 @@ pub fn run(o: Options) -> Result<()> {
                 alias: String::new(),
                 naming: None,
                 board_name: String::new(),
+                for_station: false,
+                switches: 0,
                 doing: Doing::default(),
                 listen: false,
                 more_inputs: false,

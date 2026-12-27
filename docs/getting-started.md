@@ -62,10 +62,38 @@ It links with all the others by itself, and you do not have to go past them.
 - One input can go to several outputs and PCs, and several inputs can go to one output.
 
 **Boards** are sets of cords, for example one for FT8 and one for SSB. Switch at the top right.
-**Save as new** starts a board with the cords that are in now. Each PC has its own boards. Names,
-pins, loudness and the transmitter mark are the same on all boards.
+**Save as new** starts a board with the cords that are in now. Names, pins, loudness and the
+transmitter mark are the same on all boards.
 
 ![One radio input split into left and right, each sent as its own line](images/split-left-right.png)
+
+## One click for all PCs
+
+A board can be for one PC, or **for the whole station**. A station board is a name that every PC knows,
+such as "Contest". Each PC has its own cords on it. Pick it on any PC, and all PCs switch.
+
+![The menu with the two kinds of boards](images/boards-menu.png)
+
+1. On any PC, click **Board**, then **Save as new**. Type a name, tick **For the whole station**, and click
+   **Save**. For a board you have already, tick **Use ... for the whole station** in the same menu.
+2. All PCs are on the new board now. It starts with the cords each PC had in, so the sound goes on.
+   If a PC has a board with that name already, it uses that one.
+3. Go to each PC and arrange its cords. They are kept on that PC only.
+
+Good to know:
+
+- **It does not matter which PC you use.** The last pick counts. A PC that was off follows when it is
+  back.
+- **Rename** and **Delete** do the same on every PC. **Undo** brings a deleted board back, with the
+  cords of every PC.
+- Taking the tick off again leaves every PC its cords, as a board of its own.
+- **One PC can do something else.** Pick one of its own boards. A line at the top then says which
+  board the station uses, with a button to go back. It also goes back when somebody picks a
+  station board.
+- **The transmitter becomes safe** when the board changes, also from another PC. Arming is always done
+  by hand, on the PC with the radio.
+
+![This PC is on a board of its own](images/own-board.png)
 
 ## New versions
 
@@ -76,7 +104,7 @@ When a line says that a new version is out, click **Update**, and do the same on
 
 Everything except "armed" is remembered in `shackpatch.json` next to the program. If you used an
 earlier version, your cords, names, pins and boards move over, and the old file is kept next to it, as
-`shackpatch.before-0.3.json` (or `shackpatch.before-boards.json` if it is from the very first version).
+`shackpatch.before-0.4.json` (`before-0.3` or `before-boards` if it is from an older version).
 
 Coming from 0.1, you have to pair the PCs once.
 

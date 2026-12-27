@@ -4,7 +4,7 @@ How it works inside, how to build it, and the test commands. You do not need any
 
 ## How it works
 
-Sound travels as uncompressed 16-bit, 48 kHz mono over UDP, about 800 kbit/s per line, so digital
+Sound travels as uncompressed 16-bit, 48 kHz mono over UDP, about 800 kbit/s per line and copy, so digital
 modes are not touched by a lossy codec. The same port carries small control messages: each PC tells
 the others twice a second its name and which lines it offers, with their names and colours. Both
 travel encrypted, in one session per member of the station. [Security](security.md) has the details
@@ -21,6 +21,17 @@ never sent on.
 Version 0.2 shows one other PC at a time and says in its messages whether that is you (`shows`). From 0.3
 on it is always true, and the rest of the format is the same, so both can be in one station.
 
+Every sound packet goes out twice, the second time 10 ms later as a datagram of its own (`twice`). Losses
+on Wi-Fi come in bunches, so the copy must not follow right behind; and it must be in time for a
+buffer of 40 ms, of which some 20 ms is left after the sound card and the packet itself took their part. The
+second copy is marked, so that it does not count for the timing. A packet counts as lost when five later ones
+have come without it. PCs with a version before 0.4 get one copy, because they would take the later arrival
+for jitter.
+
+The boards of the station (`shared`) are a list of names with the time of the last change, and the last
+pick. Every hello carries all of it, and the latest of each wins, so there is no PC in charge and one that
+was off catches up. Which cords are on a board is only in the settings of each PC.
+
 Two sound cards never run at exactly the same speed. The receiver averages its buffer level over
 several seconds and corrects the playback speed by a few millionths. That correction changes by at
 most 5 ppm per second and never exceeds 300 ppm. If the buffer is far off, it skips or refills once
@@ -30,8 +41,10 @@ instead.
                 simulated time: packet, packetizer, seq, arrival, jitter, drift, resample, engine,
                 wire (what a datagram is), secure (sessions between members), pairing (joining
                 with a code), control (messages between members), link (the members and what
-                each offers), release (what counts as a newer version)
-    src/app/    board (what is wanted), patching (makes it run), taps (one stream per input),
+                each offers), shared (the boards of the station), twice (the second copy), release
+                (what counts as a newer version)
+    src/app/    board (what is wanted), station_boards (this PC's side of those),
+                patching (makes it run), taps (one stream per input),
                 transmit (the safe and armed gate), cables (which devices are one
                 virtual cable, and who uses it), stalls (how late the audio threads run),
                 secret (the station key in the settings), net, devices, input, config,
@@ -73,13 +86,13 @@ linker (260 characters). Move the project or set `CARGO_TARGET_DIR` to a short p
 2. If a crate was added or updated, run `python tools/notices.py`. It writes
    `THIRD-PARTY-NOTICES.md` again, and stops at a licence that is not on its list. A test fails if you
    forget.
-3. Commit, and push a tag with the same version: `git tag v0.3.0`, `git push origin v0.3.0`.
+3. Commit, and push a tag with the same version: `git tag v0.4.0`, `git push origin v0.4.0`.
 4. The workflow `release.yml` tests, builds, and makes a **draft** release. Download its
    `shackpatch.exe` and try it. Write what is new.
 5. Publish the draft, **not** as a pre-release, and leave **Set as the latest release** on. From then
    on running copies find it. They ignore drafts and pre-releases.
 
-A tag must look like `v0.3.0` and the program must be called `shackpatch.exe`, or updating does not
+A tag must look like `v0.4.0` and the program must be called `shackpatch.exe`, or updating does not
 work. If you ever change the network format, raise the version in `wire.rs`, and keep the beacon as it
 is, so that both sides can say who is older.
 
@@ -119,8 +132,9 @@ get stand-in devices. Those come from a `test` section in the settings file:
     }
 
 `"code": "123456"` in the same section makes **Add a PC** show that code instead of a random one, and
-`code_lasts_s` sets how long it works. Like the rest of the section, both are ignored without
-`--test`.
+`code_lasts_s` sets how long it works. `"lose_percent": 3` loses that share of all outgoing datagrams at
+random, and `twice_to_old` sends sound twice to versions before 0.4 as well. Like the rest of the section,
+these are ignored without `--test`.
 
 With stand-ins no real device is opened. `pretend_programs` are programs that have a device open,
 `pretend_default` is Windows' default output. `in_front` (true or false) sets how lively the lamps are. The buttons that open a web page or Windows' settings

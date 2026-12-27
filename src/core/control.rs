@@ -6,6 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::release::Version;
+use crate::shared::Shared;
 use crate::wire::tidy;
 
 /// First byte of a sealed message.
@@ -66,6 +67,9 @@ pub enum Message {
         /// Version of the program there. Empty if it is from before this field.
         #[serde(default)]
         version: String,
+        /// The boards of the station. Versions before 0.4 do not know them and leave this out.
+        #[serde(default, skip_serializing_if = "Shared::is_empty")]
+        boards: Shared,
     },
     Bye { why: Goodbye },
 }
@@ -79,7 +83,8 @@ impl Message {
 
     pub fn decode(b: &[u8]) -> Option<Message> {
         let mut m: Message = serde_json::from_slice(b.strip_prefix(&[CONTROL])?).ok()?;
-        if let Message::Hello { name, lines, resting, version, .. } = &mut m {
+        if let Message::Hello { name, lines, resting, version, boards, .. } = &mut m {
+            boards.clean();
             tidy(name);
             tidy(version);
             // Only a real version number gets shown.
@@ -116,6 +121,7 @@ mod tests {
             }],
             resting: vec!["Microphone".into()],
             version: "0.2.0".into(),
+            boards: Shared::default(),
         };
         assert_eq!(Message::decode(&m.encode()), Some(m));
         let newer = b"\x01{\"type\":\"bye\",\"why\":\"leaving\",\"extra\":5}";
@@ -126,6 +132,17 @@ mod tests {
             let Some(Message::Hello { version, name, .. }) = Message::decode(old.as_bytes()) else { panic!() };
             assert_eq!((name.as_str(), version.as_str()), ("A", seen));
         }
+        // Boards travel along, cleaned. Versions before 0.4 skip what they do not know.
+        let text = "\x01{\"type\":\"hello\",\"name\":\"A\",\"hears\":true,\"shows\":true,\"lines\":[],\"boards\":{\"list\":[{\"id\":\"1\",\"name\":\" FT8\\n\",\"at\":5},{\"id\":\"..\",\"name\":\"X\",\"at\":5}],\"pick\":{\"board\":\"1\",\"at\":6,\"by\":\"a\"},\"extra\":1}}";
+        let Some(Message::Hello { boards, .. }) = Message::decode(text.as_bytes()) else { panic!() };
+        assert_eq!((boards.current().unwrap().name.as_str(), boards.boards().count()), ("FT8", 1));
+        #[derive(Deserialize)]
+        #[serde(tag = "type", rename_all = "lowercase")]
+        enum Of03 {
+            Hello { lines: Vec<Line> },
+        }
+        let Of03::Hello { lines } = serde_json::from_str(&text[1..]).unwrap();
+        assert!(lines.is_empty());
         assert!(Message::decode(b"\x02{}").is_none() && Message::decode(b"").is_none());
     }
 }

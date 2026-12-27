@@ -16,7 +16,7 @@ use shackpatch::secure::{OVERHEAD, Session, open};
 use shackpatch::wire::{self, Datagram, Kind};
 
 use super::board::Board;
-use super::config::{DEFAULT_PORT, Patch, Source};
+use super::config::{DEFAULT_PORT, Patch, Source, random};
 use super::patching::{Flow, Peak};
 use super::stalls::Stalls;
 use super::{now_ns, use_audio_priority};
@@ -73,9 +73,16 @@ pub struct Net {
     pub line_peaks: Mutex<BTreeMap<(String, String), Arc<Peak>>>,
     /// Datagrams dropped because they were forged, repeated or not for us.
     pub refused: AtomicU64,
+    /// For tests: how many of ten thousand datagrams to lose on purpose, and how many that were.
+    lose: u64,
+    pub lost: AtomicU64,
 }
 
 impl Net {
+    pub fn losing(percent: f64) -> Net {
+        Net { lose: (percent.clamp(0.0, 100.0) * 100.0) as u64, ..Net::default() }
+    }
+
     /// Sends one audio packet to another PC. False if it could not be sent.
     pub fn send_audio(&self, pc: &str, p: &Packet) -> bool {
         let (mut plain, mut sealed) = ([SOUND; 1 + MAX_PACKET], [0; 1 + MAX_PACKET + OVERHEAD]);
@@ -136,6 +143,10 @@ impl Net {
     }
 
     fn send(&self, bytes: &[u8], to: SocketAddr) -> bool {
+        if self.lose > 0 && random() % 10_000 < self.lose {
+            self.lost.fetch_add(1, Relaxed);
+            return true;
+        }
         self.socket.read().unwrap().as_ref().is_some_and(|s| s.send_to(bytes, to).is_ok())
     }
 
@@ -179,8 +190,8 @@ fn keep_waiting_packets(s: &UdpSocket) -> windows::core::Result<()> {
     }
 }
 
-/// A second of what five PCs can send with two lines each.
-const WAITING_BYTES: i32 = 1 << 20;
+/// A second of what five PCs can send with two lines each, all of it twice.
+const WAITING_BYTES: i32 = 1 << 21;
 
 /// For the thread that handles everything except sound.
 enum Post {
@@ -307,9 +318,9 @@ fn on_audio(feeds: &mut [Feed], routes: &Routes, p: Packet, from: &str, now: u64
         if matches!(&f.patch.from, Source::Line(pc, l) if *pc == route.pc && *l == route.label) {
             f.flow.peak.note(p.peak());
             f.intake.on_packet(p, now);
-            let [received, lost, ..] = f.intake.totals();
-            f.flow.received.store(received, Relaxed);
-            f.flow.lost.store(lost, Relaxed);
+            f.flow.received.store(f.intake.totals()[0], Relaxed);
+            f.flow.lost.store(f.intake.lost_for_good(), Relaxed);
+            f.flow.rescued.store(f.intake.rescued, Relaxed);
         }
     }
 }
@@ -356,6 +367,7 @@ fn then(board: &Board, now: u64, f: impl FnOnce(&Board) -> Vec<Event>) {
                 board.net.send(&bytes, to);
             }
             Event::Changed => board.remember_station(),
+            Event::Boards(boards) => board.hear_boards(&boards),
             Event::LinesPulled(pc, labels) => board.lines_pulled(&pc, &labels),
             Event::Gone(pc) => board.pc_gone(&pc),
             Event::Full(name) => board.tell(format!("{name} cannot join: a station can have {MAX_PCS} PCs, and this one has them all.")),
@@ -398,18 +410,18 @@ pub fn announce(board: &Arc<Board>) {
     const HELLO_NS: u64 = 500_000_000;
     let mut last_hello = 0;
     let mut last_look: Option<(u64, bool)> = None;
-    let mut last_offers = BTreeMap::new();
+    let mut last_told = Default::default();
     while !board.stopping() {
         std::thread::sleep(Duration::from_millis(50));
         let now = now_ns();
-        let offers = board.offered();
+        let told = (board.offered(), board.config().shared.clone());
         let (out, targets, linked) = {
             let mut link = board.link.lock().unwrap();
             let mut out = link.tick(now);
-            if link.hurry || now - last_hello > HELLO_NS || offers != last_offers {
-                out.extend(link.hellos(&offers, now));
+            if link.hurry || now - last_hello > HELLO_NS || told != last_told {
+                out.extend(link.hellos(&told.0, &told.1, now));
                 last_hello = now;
-                last_offers = offers;
+                last_told = told;
             }
             let targets = link.targets(now);
             let linked = !targets.is_empty() && targets.len() == link.members().len();

@@ -647,6 +647,10 @@ impl Window {
         let is_pc = matches!(r.what, Dest::Pc(_));
         let fed = !is_pc && s.fed(&r.what);
         let armed = s.armed.contains(&r.what);
+        if s.config.is_transmitter(&r.what) && !armed {
+            // Safe means silent, so nothing sinks slowly here.
+            self.levels.remove(&r.what.key());
+        }
         let level = fed.then(|| {
             let into = s.patches.iter().filter(|(p, _)| p.to == r.what).map(|(_, v)| v.out_db);
             self.level(ui, r.what.key(), into.fold(-120.0, f32::max))

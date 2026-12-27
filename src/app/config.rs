@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use shackpatch::pairing::SavedMember;
+use shackpatch::shared::Shared;
 
 pub const DEFAULT_PORT: u16 = 47_000;
 const FIRST_BOARD: &str = "Default";
@@ -269,6 +270,9 @@ fn is_false(b: &bool) -> bool {
 pub struct SavedBoard {
     pub name: String,
     pub patches: Vec<Patch>,
+    /// The id it has in the station, if it is not for this PC only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub station: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -327,6 +331,10 @@ pub struct TestSettings {
     /// A pretend GitHub on this PC, like http://127.0.0.1:8000. Without it, a test run never asks
     /// for newer versions.
     pub update_feed: Option<String>,
+    /// How many percent of all datagrams to lose on purpose, at random.
+    pub lose_percent: f64,
+    /// Send sound twice to versions before 0.4 as well, to see what they make of it.
+    pub twice_to_old: bool,
     /// Folder for a WAV file of what reaches each pretend output, one per cord.
     pub record_to: Option<PathBuf>,
 }
@@ -388,6 +396,14 @@ pub struct Config {
     pub boards: Vec<SavedBoard>,
     /// Index of the board in use.
     pub board: usize,
+    /// Which boards the station has, and which one it uses.
+    #[serde(skip_serializing_if = "Shared::is_empty")]
+    pub shared: Shared,
+    /// This PC's cords on boards that were removed from the station, in case one comes back.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<SavedBoard>,
+    /// Send all sound to other PCs twice, against losses on the way.
+    pub send_twice: bool,
     /// The cords of a settings file from before there were boards.
     #[serde(skip_serializing)]
     patches: Vec<Patch>,
@@ -424,8 +440,11 @@ impl Default for Config {
             buffer_ms: 40,
             look: Look::Windows,
             chosen: false,
-            boards: vec![SavedBoard { name: FIRST_BOARD.into(), patches: vec![] }],
+            boards: vec![SavedBoard { name: FIRST_BOARD.into(), ..SavedBoard::default() }],
             board: 0,
+            shared: Shared::default(),
+            removed: vec![],
+            send_twice: true,
             patches: vec![],
             sources: BTreeMap::new(),
             devices: BTreeMap::new(),
@@ -459,7 +478,7 @@ impl Config {
 
     /// Points everything that has to do with one PC to another: cords, names and colours.
     fn repoint(&mut self, old: impl Fn(&str) -> bool, new: &str) {
-        for b in &mut self.boards {
+        for b in self.boards.iter_mut().chain(&mut self.removed) {
             let mut kept: Vec<Patch> = vec![];
             for mut p in b.patches.drain(..) {
                 if let Source::Line(pc, _) = &mut p.from
@@ -590,9 +609,13 @@ impl Config {
                 // An older program cannot use all of the newer form, so keep it a copy to go back to.
                 if !text.contains("\"boards\"") {
                     let _ = std::fs::write(path.with_extension("before-boards.json"), &text);
-                    c.boards = vec![SavedBoard { name: FIRST_BOARD.into(), patches: std::mem::take(&mut c.patches) }];
+                    c.boards = vec![SavedBoard { name: FIRST_BOARD.into(), patches: std::mem::take(&mut c.patches), station: None }];
                 } else if text.contains("\"peer\":") {
                     let _ = std::fs::write(path.with_extension("before-0.3.json"), &text);
+                } else if !text.contains("\"send_twice\"") {
+                    // 0.3 can open the newer form too. It then has all cords, but no longer knows which
+                    // boards are the station's.
+                    let _ = std::fs::write(path.with_extension("before-0.4.json"), &text);
                 }
                 if text.contains("\"peer\":") {
                     c.move_to_several_pcs();
@@ -642,6 +665,11 @@ impl Config {
             self.boards = Config::default().boards;
         }
         self.board = self.board.min(self.boards.len() - 1);
+        self.shared.clean();
+        if self.station.is_none() {
+            self.part_from_boards();
+        }
+        self.settle();
         // The window refuses to pass a line on, but the file may have been edited.
         self.boards.iter_mut().for_each(|b| b.patches.retain(|p| !matches!((&p.from, &p.to), (Source::Line(..), Dest::Pc(_)))));
         for p in self.patches().clone() {
@@ -802,6 +830,47 @@ mod tests {
         assert!(c.pcs.is_empty());
     }
 
+    /// The settings of 0.3.0 as it saves them, and of 0.4 as 0.3.0 reads and saves them again.
+    #[test]
+    fn settings_move_between_0_3_and_0_4_without_losing_cords() {
+        let mut new = load(&of_0_2(r#"{"id":"d-D","name":"D"}"#, r#"{"id":"d-D","name":"D"}"#)).0;
+        let as_0_3 = |c: &Config| {
+            let mut v = serde_json::to_value(c).unwrap();
+            for field in ["shared", "removed", "send_twice"] {
+                v.as_object_mut().unwrap().remove(field);
+            }
+            v["boards"].as_array_mut().unwrap().iter_mut().for_each(|b| {
+                b.as_object_mut().unwrap().remove("station");
+            });
+            v.to_string()
+        };
+        let dir = std::env::temp_dir().join(format!("shackpatch-test-{:x}", random()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (path, kept) = (dir.join("s.json"), dir.join("s.before-0.4.json"));
+        let old = as_0_3(&new);
+        std::fs::write(&path, &old).unwrap();
+        let (c, note) = Config::load(&path, None, false);
+        assert_eq!((&c, note), (&new, None));
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), old);
+        assert!(c.send_twice && c.boards.iter().all(|b| b.station.is_none()));
+
+        // With a station board. A second start makes no second copy.
+        new.share_board("me");
+        new.save(&path).unwrap();
+        assert_eq!(Config::load(&path, None, false).0, new);
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), old);
+        // 0.3 gives every cord back, and only forgets that a board was the station's.
+        std::fs::write(&path, as_0_3(&new)).unwrap();
+        let (back, _) = Config::load(&path, None, false);
+        assert_eq!((back.board, back.patches()), (new.board, new.patches()));
+        assert!(back.shared.is_empty() && back.board_now().station.is_none());
+        // The station's list makes it the station's again, with the same cords.
+        let mut back = back;
+        back.hear(&new.shared).unwrap();
+        assert_eq!(back.boards, new.boards);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn version_0_2_can_still_read_the_cords() {
         #[derive(Debug, PartialEq, Deserialize)]
@@ -824,5 +893,6 @@ mod tests {
         assert!(Config::load(&path, None, true).0.test.is_some());
         assert!(Config::load(&path, None, false).0.test.is_none());
         std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(path.with_extension("before-0.4.json")).unwrap();
     }
 }

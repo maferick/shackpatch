@@ -17,6 +17,7 @@ use std::sync::Arc;
 use crate::control::{Goodbye, Line, Message};
 use crate::pairing::SavedMember;
 use crate::secure::{OVERHEAD, Session, Sessions, StationKey};
+use crate::shared::{Shared, knows_boards};
 use crate::wire::{Age, Beacon, Kind};
 
 const LOST_AFTER_NS: u64 = 3_000_000_000;
@@ -60,6 +61,8 @@ pub enum Event {
     Send(SocketAddr, Vec<u8>),
     /// The members or their names or addresses changed; worth saving.
     Changed,
+    /// What a member knows about the boards of the station. Comes with every hello.
+    Boards(Shared),
     /// The member with this id pulled these lines on purpose.
     LinesPulled(String, Vec<String>),
     /// The member with this id closed ShackPatch, or is no longer with us.
@@ -198,6 +201,12 @@ impl Link {
         self.members.get(id).filter(|m| fresh(m.hello_ns, now, LOST_AFTER_NS)).map(|m| m.version.as_str())
     }
 
+    /// Whether sound for this member goes out twice. Older versions would not mistake the second copy
+    /// for new sound, but take its later arrival for a change in the timing.
+    pub fn takes_twice(&self, id: &str) -> bool {
+        self.members.get(id).is_some_and(|m| knows_boards(&m.version))
+    }
+
     /// Whether a member that is not linked speaks an older or newer language than this program.
     pub fn age_of(&self, id: &str) -> Age {
         self.found.get(id).map_or(Age::Same, |f| f.age)
@@ -231,7 +240,7 @@ impl Link {
     }
 
     /// A hello for every member with a session, each with the lines that are for that member.
-    pub fn hellos(&mut self, offers: &BTreeMap<String, Offer>, now: u64) -> Vec<(SocketAddr, Vec<u8>)> {
+    pub fn hellos(&mut self, offers: &BTreeMap<String, Offer>, boards: &Shared, now: u64) -> Vec<(SocketAddr, Vec<u8>)> {
         self.hurry = false;
         let Some(sessions) = &self.sessions else { return vec![] };
         let hello = |(id, m): (&String, &Member)| {
@@ -243,6 +252,7 @@ impl Link {
                 lines,
                 resting,
                 version: env!("CARGO_PKG_VERSION").into(),
+                boards: boards.clone(),
             };
             Some((m.addr?, seal(sessions.current(id)?, &message)?))
         };
@@ -320,7 +330,7 @@ impl Link {
             return events;
         }
         match m {
-            Message::Hello { name, hears, shows, lines, resting, version } => {
+            Message::Hello { name, hears, shows, lines, resting, version, boards } => {
                 // Whoever has the station key is a member, also when another member let it in.
                 let new = !self.members.contains_key(id);
                 if new && self.full() {
@@ -345,6 +355,10 @@ impl Link {
                 let kept = |old: &String| lines.iter().any(|l| l.label == *old) || resting.contains(old);
                 let pulled: Vec<String> = m.offer.lines.iter().map(|l| &l.label).filter(|l| !kept(l)).cloned().collect();
                 m.offer = Offer { lines, resting };
+                // Before the pulled lines: if a board went, the cords on it go with it, unharmed.
+                if !boards.is_empty() {
+                    events.push(Event::Boards(boards));
+                }
                 // While version 0.2 shows another PC, it offers us nothing, but it pulled nothing.
                 if shows && !pulled.is_empty() {
                     events.push(Event::LinesPulled(id.clone(), pulled));
@@ -404,6 +418,7 @@ mod tests {
         resting: Vec<String>,
         /// What it offers to one of them instead.
         only: BTreeMap<String, Offer>,
+        boards: Shared,
         /// As version 0.2 behaves with this member on its board.
         shows: Option<String>,
         events: Vec<Event>,
@@ -412,7 +427,7 @@ mod tests {
     fn pc(n: u8, key: &StationKey, others: &[u8]) -> Pc {
         let mut link = Link::new(format!("id{n}"), format!("PC{n}"));
         link.enter(key.clone(), others.iter().map(|o| saved(*o)).collect());
-        Pc { n, link, lines: vec![], resting: vec![], only: BTreeMap::new(), shows: None, events: vec![] }
+        Pc { n, link, lines: vec![], resting: vec![], only: BTreeMap::new(), boards: Shared::default(), shows: None, events: vec![] }
     }
 
     impl Pc {
@@ -425,7 +440,7 @@ mod tests {
                     let Offer { lines, resting } = if shows { offer.clone() } else { Offer::default() };
                     let hears = fresh(self.link.members[&m.id].hello_ns, now, LOST_AFTER_NS);
                     let name = self.link.name.clone();
-                    let hello = Message::Hello { name, hears, shows, lines, resting, version: "0.2.0".into() };
+                    let hello = Message::Hello { name, hears, shows, lines, resting, version: "0.2.0".into(), boards: Shared::default() };
                     Some((m.address?, seal(self.link.sessions.as_ref()?.current(&m.id)?, &hello)?))
                 };
                 return self.link.members().into_iter().filter_map(hello).collect();
@@ -434,7 +449,7 @@ mod tests {
                 let o = self.only.get(&id).unwrap_or(&offer).clone();
                 (id, o)
             });
-            self.link.hellos(&offers.collect(), now)
+            self.link.hellos(&offers.collect(), &self.boards.clone(), now)
         }
 
         fn status(&self, n: u8, now: u64) -> Status {
@@ -463,6 +478,9 @@ mod tests {
             for e in events {
                 match e {
                     Event::Send(to, d) => out.push((to, d)),
+                    Event::Boards(b) => {
+                        self.boards.merge(&b);
+                    }
                     e => self.events.push(e),
                 }
             }
@@ -521,6 +539,36 @@ mod tests {
         let beacon = b.link.beacon(true, false);
         a.link.on_beacon(beacon, Age::Newer, addr(2), 8 * S);
         assert_eq!((a.status(2, 8 * S), a.link.age_of("id2")), (Status::Looking, Age::Newer));
+    }
+
+    #[test]
+    fn boards_reach_members_only() {
+        use crate::shared::Standing;
+        let key = StationKey::new_random();
+        let (mut a, mut b, mut c) = (pc(1, &key, &[2, 3]), pc(2, &key, &[1, 3]), pc(3, &key, &[1, 2]));
+        let mut out = pc(4, &StationKey::new_random(), &[1, 2, 3]);
+        a.boards.set("x", "Contest", Standing::InUse, 1);
+        a.boards.pick_board("x", "id1", 1);
+        out.boards.set("y", "Evil", Standing::InUse, 900);
+        out.boards.pick_board("y", "id4", 900);
+        // c cannot reach a, and hears it from b.
+        run(&mut [&mut a, &mut b, &mut c, &mut out], 0, 3 * S, |f, t| (f, t) != (1, 3) && (f, t) != (3, 1));
+        assert_eq!((&b.boards, &c.boards), (&a.boards, &a.boards));
+        assert_eq!(a.boards.current().unwrap().name, "Contest");
+        assert_eq!((out.boards.boards().count(), a.boards.boards().count()), (1, 1));
+        assert!(b.link.takes_twice("id1") && !b.link.takes_twice("id4"));
+
+        // b is taken off the list by a. What was made with the old session no longer counts.
+        let session = b.link.sessions.as_ref().unwrap().current("id1").unwrap().clone();
+        b.boards.pick_board("none", "id2", 5000);
+        let hello = |boards: &Shared| Message::Hello { name: "PC2".into(), hears: true, shows: true, lines: vec![], resting: vec![], version: String::new(), boards: boards.clone() };
+        let late = seal(&session, &hello(&b.boards)).unwrap();
+        a.link.forget("id2");
+        assert!(a.receive(&late, addr(2), 3 * S).is_empty() && a.boards.current().is_some());
+        // Neither does anything after a new key.
+        a.link.enter(StationKey::new_random(), vec![]);
+        run(&mut [&mut a, &mut b], 3 * S, 9 * S, all);
+        assert_eq!(a.boards.current().unwrap().name, "Contest");
     }
 
     #[test]

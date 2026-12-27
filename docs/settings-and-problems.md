@@ -9,6 +9,7 @@ What each setting means, and the problems people run into most.
 | This PC               | The name the other PCs see. Normally the Windows computer name       |
 | Look                  | Light, dark, or whatever Windows uses                                |
 | Station               | The PCs that belong together. See below                              |
+| Sound to the other PCs | Whether everything is sent twice. See below                          |
 | Cables on this PC     | The virtual cables, and what each is used for                        |
 | Windows Firewall      | Whether other PCs can get in, with a button to allow it              |
 | Start with Windows    | Off unless you turn it on                                            |
@@ -36,6 +37,28 @@ What each setting means, and the problems people run into most.
 
 [Security](security.md) tells what this protects.
 
+- A PC that **leaves** keeps its cords. The boards of the station become boards of its own.
+
+[Station boards](getting-started.md#one-click-for-all-pcs) explains how one click switches all PCs.
+
+## Send everything twice
+
+Sound travels in small packets, and on a poor network some of them do not arrive. Each one is
+therefore sent a second time, a hundredth of a second later. If the first is lost, the second fills
+the gap, without extra delay.
+
+- **It helps on Wi-Fi** and other networks that lose a packet now and then. If both copies are lost,
+  because the network was gone for longer, you still hear a gap.
+- **It does not help a PC that is too busy.**
+- It takes about 1.6 megabit per second per line instead of 0.8. Turn it off if that is too much.
+- Each PC decides for the lines that it sends. A PC with a version before 0.4 gets everything once.
+
+To see whether you need it, click a cord that comes from another PC, on the PC where it arrives, and open
+**The numbers**. *Saved by the second copy* counts the gaps you did not hear, *Lost on the way* those you
+did.
+
+![The numbers of a cord on a poor network](images/numbers.png)
+
 ## New versions
 
 ![The line that says a new version is out](images/new-version.png)
@@ -48,10 +71,13 @@ What each setting means, and the problems people run into most.
   is no sound. Your settings, station and cords stay.
 - Set the transmitter to safe first. ShackPatch does not update while it is armed.
 - **Update the other PCs too.** Settings shows which PC runs another version.
-- **From 0.2 to 0.3** you can do one PC at a time. A PC with 0.2 links to one other PC at a time. The
-  others say **"Update ..."** with its name. To choose which one it links to until then, use **Put on the
+- **You can do one PC at a time.** Until a PC has 0.4 it does not follow the boards of the station, and the
+  others say **"Update ..."** with its name. Its sound goes on as before.
+- **A PC with 0.2** links to only one other PC. To choose which one until you update it, use **Put on the
   board** in its settings.
 - If the new version does not start, the old one comes back by itself.
+- **Going back from 0.4 to 0.3** keeps all your cords and boards. Only which boards were the station's is
+  forgotten.
 
 ShackPatch can only replace itself in a folder where you may write, such as Documents. If it says that
 it cannot, download the new `shackpatch.exe` yourself and put it over the old one.
@@ -65,6 +91,10 @@ it cannot, download the new `shackpatch.exe` yourself and put it over the old on
   again with a code. If you did neither, the firewall on that PC may be in the way.
 - **"... runs an older ShackPatch"** or a **newer** one: put the same version on all PCs.
 - **"Update ...: 0.2.0 links to one PC at a time"**: click Update on that PC.
+- **"Update ...: 0.3.0 does not follow station boards"**: click Update on that PC.
+- **"The station uses the board ..."**: this PC is on another one. Click the button to go back, or leave it.
+- **"Another PC just changed the board"**: you clicked **Transmit** right after that. Look at the cords
+  first, then click again.
 - **"This line comes from ... To send it to ..., plug it in on ..."**: lines are not passed on. Go to the
   PC that is named, and send it to the third PC from there.
 - **"A station can have 6 PCs"**: see [The station](#the-station).
@@ -73,7 +103,8 @@ it cannot, download the new `shackpatch.exe` yourself and put it over the old on
   not name the PC that shows the code, it cannot be found. See the first point.
 - **"The station key in these settings only works for ..."**: the settings came from another PC or
   Windows user. Pair this PC again.
-- **Sound drops out** on Wi-Fi: raise the buffer, or use a network cable. If it happens when the PC is
+- **Sound drops out** on Wi-Fi: check that the PC that sends it has **Send everything twice** on. Then raise
+  the buffer, or use a network cable. If it happens when the PC is
   very busy, close other programs.
 - **The window does not open**: start it with `shackpatch --opengl`.
 

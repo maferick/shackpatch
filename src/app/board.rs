@@ -21,12 +21,14 @@ use shackpatch::link::{Found, Link, MAX_PCS, Offer, Status};
 use shackpatch::pairing::{self, Host, HostState, Join, Refusal, SavedMember, Welcome, random_code};
 use shackpatch::release::Feed;
 use shackpatch::secure::StationKey;
+use shackpatch::shared::{Shared, Standing};
 use shackpatch::wire::{Age, Kind};
 
 use super::cables::{self, Cables};
 use super::config::{Config, DeviceSettings, Dest, Patch, SavedBoard, SavedStation, Source, SourceSettings};
 use super::firewall::{self, Verdict};
 use super::net::Net;
+use super::station_boards::News;
 use super::transmit::Transmitters;
 use super::update::{self, Updates};
 use super::{now_ns, patching, secret};
@@ -100,11 +102,15 @@ enum Undo {
     /// Each with its place in the list, so that lines keep their order.
     Cords(Vec<(usize, Patch)>),
     Board(usize, SavedBoard),
+    /// A board of the station that was removed: its id and name.
+    StationBoard(String, String),
     /// Splitting or joining an input: whether it was split, and all boards as they were.
     Split(String, bool, Vec<SavedBoard>),
 }
 
 const UNDO_FOR: Duration = Duration::from_secs(10);
+/// After another PC switched the board, a click on "Arm" may still have been meant for the old one.
+const ARM_AFTER: Duration = Duration::from_secs(1);
 
 pub struct Board {
     path: PathBuf,
@@ -126,6 +132,8 @@ pub struct Board {
     undo: Mutex<Option<(Undo, String, Instant)>>,
     /// Cords that went because another PC pulled their line, in case it changes its mind.
     pulled_there: Mutex<Vec<(Patch, Instant)>>,
+    /// How often another PC changed which board is in use here, and when it last did.
+    switched_there: Mutex<(u64, Option<Instant>)>,
     pub updates: Updates,
     /// Things to tell the user once.
     pub notices: Mutex<Vec<String>>,
@@ -177,11 +185,10 @@ impl Board {
         Board {
             path,
             listen_on,
-            config: Mutex::new(config),
             unsaved: AtomicBool::new(true),
             link: Mutex::new(link),
             seen: Mutex::default(),
-            net: Net::default(),
+            net: Net::losing(config.test.as_ref().map_or(0.0, |t| t.lose_percent)),
             pairing: Mutex::default(),
             look_at: Mutex::default(),
             cables: Mutex::default(),
@@ -190,11 +197,13 @@ impl Board {
             watch: Mutex::default(),
             undo: Mutex::default(),
             pulled_there: Mutex::default(),
+            switched_there: Mutex::default(),
             updates: Updates::new(feed),
             notices: Mutex::default(),
             on_change: OnceLock::new(),
             stop: AtomicBool::new(false),
             wake: Default::default(),
+            config: Mutex::new(config),
         }
     }
 
@@ -343,12 +352,17 @@ impl Board {
 
     /// Transmitters stay safe: pulling made them so, and this does not arm them.
     pub fn undo(&self) {
-        let undo = self.undo.lock().unwrap().take();
+        let (me, undo) = (self.me(), self.undo.lock().unwrap().take());
         match undo {
             Some((Undo::Cords(patches), ..)) => self.plug_back(&patches),
             Some((Undo::Board(i, b), ..)) => self.use_boards(|c| {
                 c.board = i.min(c.boards.len());
                 c.boards.insert(c.board, b);
+            }),
+            Some((Undo::StationBoard(id, name), ..)) => self.use_boards(|c| {
+                c.set_station_board(&id, &name, Standing::InUse);
+                c.shared.pick_board(&id, &me, super::station_boards::now_ms());
+                c.back_to_station();
             }),
             Some((Undo::Split(name, was, boards), ..)) => self.use_boards(|c| {
                 c.devices.entry(Source::Capture(name).key()).or_default().split = was;
@@ -416,38 +430,122 @@ impl Board {
         self.learn_lines();
     }
 
-    pub fn switch_board(&self, i: usize) {
-        self.use_boards(|c| c.board = i.min(c.boards.len() - 1));
+    /// This PC, as the others know it.
+    fn me(&self) -> String {
+        self.link.lock().unwrap().id.clone()
     }
 
-    fn good_name(&self, name: &str, except: Option<usize>) -> Result<String, String> {
-        let name = name.trim();
-        let c = self.config();
-        let same = |b: &SavedBoard| b.name.to_lowercase() == name.to_lowercase();
-        if name.is_empty() {
-            Err("Give the board a name first.".into())
-        } else if c.boards.iter().enumerate().any(|(i, b)| Some(i) != except && same(b)) {
-            Err(format!("There already is a board called {name}."))
-        } else {
-            Ok(name.into())
+    /// Picks a board. One of the station is picked for all PCs.
+    pub fn switch_board(&self, name: &str) {
+        let me = self.me();
+        if self.config().board_now().name == name {
+            // Nothing changes here, but PCs that are on a board of their own come along.
+            return self.change(|c| c.use_board(c.board, &me));
         }
+        self.use_boards(|c| {
+            // By name, because another PC may have changed the list since the window was drawn.
+            if let Some(i) = c.boards.iter().position(|b| b.name == name) {
+                c.use_board(i, &me);
+            }
+        });
+    }
+
+    /// Goes to the board that the station uses, without disturbing the others.
+    pub fn back_to_station(&self) {
+        self.use_boards(Config::back_to_station);
+    }
+
+    /// Another PC tells what it knows about the station's boards.
+    pub fn hear_boards(&self, heard: &Shared) {
+        let (news, safe) = {
+            let mut c = self.config();
+            let mut new = c.clone();
+            let Some(news) = new.hear(heard) else { return };
+            // Under one lock, so that no sound gets to a transmitter with the new cords, and nobody
+            // can arm one in between.
+            let safe = if news.switched { self.transmitters.disarm(|_| true, &c) } else { vec![] };
+            let safe: Vec<String> = safe.iter().map(|d| c.dest_title(d)).collect();
+            if news.switched {
+                let mut s = self.switched_there.lock().unwrap();
+                *s = (s.0 + 1, Some(Instant::now()));
+            }
+            *c = new;
+            (news, safe)
+        };
+        self.undo.lock().unwrap().take_if(|(u, ..)| news.switched || matches!(u, Undo::Split(..)));
+        if news.switched {
+            self.pulled_there.lock().unwrap().clear();
+        }
+        self.unsaved.store(true, Relaxed);
+        // The others may not have it yet.
+        self.link.lock().unwrap().hurry = true;
+        let News { switched, picked, removed } = news;
+        let mut text = match (picked, removed.first()) {
+            (Some((name, _)), Some(old)) if switched => format!("{old} was removed from the station, which uses {name} now."),
+            (Some((name, by)), _) if switched => {
+                let who = self.config().pcs.get(&by).cloned().unwrap_or_else(|| "Another PC".into());
+                format!("{who} switched the station to {name}.")
+            }
+            (_, Some(name)) => format!("{name} was removed from the station."),
+            _ => String::new(),
+        };
+        if !safe.is_empty() {
+            text += &format!(" {} is safe again.", safe.join(" and "));
+        }
+        if !text.is_empty() {
+            self.notices.lock().unwrap().push(text.trim().into());
+        }
+        self.wake();
+        self.learn_lines();
+    }
+
+    /// Goes up each time another PC changes which board is in use here.
+    pub fn switches_there(&self) -> u64 {
+        self.switched_there.lock().unwrap().0
     }
 
     /// Starts a new board with the cords that are in now.
-    pub fn save_board_as(&self, name: &str) -> Result<(), String> {
-        let name = self.good_name(name, None)?;
+    pub fn save_board_as(&self, name: &str, for_station: bool) -> Result<(), String> {
+        let (me, name) = (self.me(), self.config().check_name(name, None)?);
+        if for_station {
+            self.config().room_for_station_board()?;
+        }
         self.use_boards(|c| {
             let patches = c.patches().clone();
-            c.boards.push(SavedBoard { name, patches });
+            c.boards.push(SavedBoard { name, patches, station: None });
             c.board = c.boards.len() - 1;
+            if for_station {
+                c.share_board(&me);
+            }
         });
+        Ok(())
+    }
+
+    /// Makes the board in use one for the whole station, or for each PC on its own again.
+    pub fn share_board(&self, on: bool) -> Result<(), String> {
+        let me = self.me();
+        let (id, name) = {
+            let c = self.config();
+            (c.board_now().station.clone(), c.board_now().name.clone())
+        };
+        match id {
+            None if on => {
+                self.config().room_for_station_board()?;
+                self.use_boards(|c| c.share_board(&me));
+            }
+            Some(id) if !on => self.change(|c| c.set_station_board(&id, &name, Standing::LetGo)),
+            _ => {}
+        }
         Ok(())
     }
 
     pub fn rename_board(&self, name: &str) -> Result<(), String> {
         let current = self.config().board;
-        let name = self.good_name(name, Some(current))?;
-        self.change(|c| c.boards[current].name = name);
+        let name = self.config().check_name(name, Some(current))?;
+        self.change(|c| match c.board_now().station.clone() {
+            Some(id) => c.set_station_board(&id, &name, Standing::InUse),
+            None => c.boards[current].name = name,
+        });
         Ok(())
     }
 
@@ -456,14 +554,19 @@ impl Board {
         if self.config().boards.len() < 2 {
             return;
         }
+        let (me, i) = (self.me(), self.config().board);
         let mut gone = None;
-        self.use_boards(|c| {
-            gone = Some((c.board, c.boards.remove(c.board)));
-            c.board = c.board.min(c.boards.len() - 1);
-        });
-        if let Some((i, b)) = gone {
-            let what = format!("Deleted the board {}.", b.name);
-            self.offer_undo(Undo::Board(i, b), what);
+        self.use_boards(|c| gone = Some(c.take_board(&me)));
+        match gone {
+            Some(SavedBoard { name, station: Some(id), .. }) => {
+                let what = format!("Deleted the board {name} on all PCs.");
+                self.offer_undo(Undo::StationBoard(id, name), what);
+            }
+            Some(b) => {
+                let what = format!("Deleted the board {}.", b.name);
+                self.offer_undo(Undo::Board(i, b), what);
+            }
+            None => {}
         }
     }
 
@@ -477,10 +580,16 @@ impl Board {
     }
 
     pub fn arm(&self, d: &Dest) {
-        let c = self.config().clone();
-        if c.is_transmitter(d) && c.patches().iter().any(|p| p.to == *d) {
-            self.transmitters.arm(d, &c);
+        // The lock is kept until it is done, so that no other PC can change the board in between.
+        let c = self.config();
+        if !c.is_transmitter(d) || !c.patches().iter().any(|p| p.to == *d) {
+            return;
         }
+        if self.switched_there.lock().unwrap().1.is_some_and(|at| at.elapsed() < ARM_AFTER) {
+            self.notices.lock().unwrap().push("Another PC just changed the board. Look at the cords, then arm again.".into());
+            return;
+        }
+        self.transmitters.arm(d, &c);
     }
 
     /// Makes transmitters safe, and tells the user why if one of them was armed.
@@ -626,8 +735,8 @@ impl Board {
 
     /// Becomes a member with this key, whether new or received, and says goodbye to the members of
     /// the station it was in. Nothing changes if Windows cannot
-    /// keep the key safe.
-    fn enter(&self, key: StationKey, name: String, members: Vec<SavedMember>, bye: Goodbye) -> Result<()> {
+    /// keep the key safe. The boards of the station it was in become its own, unless they are kept.
+    fn enter(&self, key: StationKey, name: String, members: Vec<SavedMember>, bye: Goodbye, keep_boards: bool) -> Result<()> {
         let protected = secret::protect(key.bytes())?;
         self.all_gone();
         self.net.send_byes(self, bye);
@@ -636,6 +745,9 @@ impl Board {
         self.change(|c| {
             c.station = Some(SavedStation { name, key: protected, members, new_key_by: None });
             c.unpaired = None;
+            if !keep_boards {
+                c.part_from_boards();
+            }
         });
         self.remember_station();
         self.net.publish_routes(self);
@@ -644,16 +756,20 @@ impl Board {
 
     /// Starts a station with this PC as its first member.
     pub fn start_station(&self, name: &str) -> Result<()> {
+        self.new_station(name, false)
+    }
+
+    fn new_station(&self, name: &str, again: bool) -> Result<()> {
         let name = name.trim();
         let name = if name.is_empty() { self.config().display_name() } else { name.into() };
         *self.pairing.lock().unwrap() = Pairing::default();
-        self.enter(StationKey::new_random(), name, vec![], Goodbye::NewKey)
+        self.enter(StationKey::new_random(), name, vec![], Goodbye::NewKey, again)
     }
 
-    /// Shuts every other PC out until it is added again.
+    /// Shuts every other PC out until it is added again. The station keeps its boards.
     pub fn new_station_key(&self) -> Result<()> {
         let Some(name) = self.config().station.as_ref().map(|s| s.name.clone()) else { return Ok(()) };
-        self.start_station(&name)
+        self.new_station(&name, true)
     }
 
     pub fn leave_station(&self) {
@@ -665,6 +781,7 @@ impl Board {
         self.seen.lock().unwrap().key_error = None;
         self.change(|c| {
             c.station = None;
+            c.part_from_boards();
             c.know(&[]);
         });
     }
@@ -757,7 +874,7 @@ impl Board {
             let me = self.link.lock().unwrap().id.clone();
             if members.iter().filter(|m| m.id != me).count() >= MAX_PCS {
                 self.tell(format!("The station {station} has {MAX_PCS} PCs already, and that is the most it can have."));
-            } else if let Err(e) = self.enter(key, station, members, Goodbye::Leaving) {
+            } else if let Err(e) = self.enter(key, station, members, Goodbye::Leaving, false) {
                 self.tell(format!("{e:#}."));
             }
         }
@@ -1024,23 +1141,235 @@ mod tests {
     #[test]
     fn switching_boards_and_adding_a_cord_make_it_safe() {
         let (b, gate) = armed_board();
-        b.save_board_as("FT8").unwrap();
+        b.save_board_as("FT8", false).unwrap();
         assert!(!gate.load(Relaxed));
         b.arm(&radio());
         b.patch(Source::Tone, radio()).unwrap();
         assert!(!gate.load(Relaxed));
         assert_eq!(b.config().patches().len(), 2);
         b.arm(&radio());
-        b.switch_board(0);
+        b.switch_board("Default");
         assert!(!gate.load(Relaxed));
         assert_eq!(b.config().patches().len(), 1);
+    }
+
+    /// Brings what each knows to the others, as the hellos do.
+    fn talk(all: &[&Board]) {
+        for _ in 0..2 {
+            for from in all {
+                let told = from.config().shared.clone();
+                all.iter().for_each(|to| to.hear_boards(&told));
+            }
+        }
+    }
+
+    fn in_station(id: &str) -> Board {
+        let b = named(id);
+        b.start_station("PI4XYZ").unwrap();
+        b
+    }
+
+    fn now(b: &Board) -> (String, usize) {
+        let c = b.config();
+        (c.board_now().name.clone(), c.patches().len())
+    }
+
+    fn names(b: &Board) -> Vec<String> {
+        let mut n: Vec<String> = b.config().boards.iter().map(|b| b.name.clone() + if b.station.is_some() { "*" } else { "" }).collect();
+        n.sort();
+        n
+    }
+
+    fn told(b: &Board) -> String {
+        std::mem::take(&mut *b.notices.lock().unwrap()).join(" ")
+    }
+
+    #[test]
+    fn a_pick_on_one_pc_switches_all_and_each_keeps_its_own_cords() {
+        let (a, b, c) = (in_station("a"), in_station("b"), in_station("c"));
+        for x in [&a, &b, &c] {
+            x.change(|c| c.pcs.extend([("a".into(), "RADIO-PC".into()), ("c".into(), "LAPTOP".into())]));
+        }
+        b.patch(mic(), Dest::Silent).unwrap();
+        a.save_board_as("Contest", true).unwrap();
+        talk(&[&a, &b]);
+        // What is in now goes on; the own board stays.
+        assert_eq!((now(&b), names(&b)), (("Contest".into(), 1), vec!["Contest*".into(), "Default".into()]));
+        assert_eq!(told(&b), "RADIO-PC switched the station to Contest.");
+        a.save_board_as("FT8", true).unwrap();
+        talk(&[&a, &b]);
+        b.patch(Source::Tone, Dest::Silent).unwrap();
+        // c was off all this time, and catches up.
+        talk(&[&a, &b, &c]);
+        assert_eq!((now(&a), now(&b), now(&c)), (("FT8".into(), 0), ("FT8".into(), 2), ("FT8".into(), 0)));
+        told(&b);
+        told(&c);
+        c.switch_board("Contest");
+        talk(&[&a, &b, &c]);
+        assert_eq!((now(&a), now(&b)), (("Contest".into(), 0), ("Contest".into(), 1)));
+        assert_eq!(told(&b), "LAPTOP switched the station to Contest.");
+        assert!(told(&c).is_empty());
+
+        // A board of its own changes nothing elsewhere, and there is a way back that does not either.
+        b.switch_board("Default");
+        assert_eq!(b.config().astray(), Some("Contest"));
+        talk(&[&a, &b, &c]);
+        assert_eq!((now(&a).0, now(&b).0), ("Contest".into(), "Default".into()));
+        b.back_to_station();
+        assert!(b.config().astray().is_none());
+        let before = a.config().shared.clone();
+        talk(&[&a, &b, &c]);
+        assert_eq!(a.config().shared, before);
+        // From a board of its own it follows too.
+        b.switch_board("Default");
+        a.switch_board("FT8");
+        talk(&[&a, &b, &c]);
+        assert_eq!(now(&b), ("FT8".into(), 2));
+        // Also when the station is on that board already.
+        b.switch_board("Default");
+        a.switch_board("FT8");
+        talk(&[&a, &b, &c]);
+        assert_eq!(now(&b).0, "FT8");
+    }
+
+    #[test]
+    fn renaming_and_deleting_a_station_board_reach_all_and_can_be_undone() {
+        let (a, b, late) = (in_station("a"), in_station("b"), in_station("late"));
+        a.save_board_as("Contest", true).unwrap();
+        a.save_board_as("FT8", true).unwrap();
+        talk(&[&a, &b, &late]);
+        b.patch(mic(), Dest::Silent).unwrap();
+        b.rename_board("FT8 evening").unwrap();
+        talk(&[&a, &b]);
+        assert_eq!(names(&a), ["Contest*", "Default", "FT8 evening*"]);
+        assert!(a.rename_board("contest").is_err());
+        told(&b);
+        a.delete_board();
+        talk(&[&a, &b]);
+        assert_eq!((now(&b), names(&b)), (("Contest".into(), 0), vec!["Contest*".into(), "Default".into()]));
+        assert_eq!(told(&b), "FT8 evening was removed from the station, which uses Contest now.");
+        assert_eq!(a.undo_offer().unwrap(), "Deleted the board FT8 evening on all PCs.");
+        a.undo();
+        talk(&[&a, &b]);
+        // With the cords that b had on it.
+        assert_eq!((now(&a).0, now(&b)), ("FT8 evening".into(), ("FT8 evening".into(), 1)));
+        a.delete_board();
+        a.delete_board();
+        talk(&[&a, &b, &late]);
+        // No station board is left, so each PC goes to its own.
+        for x in [&a, &b, &late] {
+            assert_eq!((now(x).0, names(x)), ("Default".into(), vec!["Default".into()]));
+            assert!(x.config().astray().is_none());
+        }
+        // The one that went is not brought back by a restart.
+        b.config().settle();
+        assert_eq!(names(&b), ["Default"]);
+    }
+
+    #[test]
+    fn a_board_that_other_pcs_have_too_becomes_one_board() {
+        let (a, b) = (in_station("a"), in_station("b"));
+        a.save_board_as("FT8", false).unwrap();
+        b.patch(mic(), Dest::Silent).unwrap();
+        b.save_board_as("ft8", false).unwrap();
+        b.switch_board("Default");
+        let all = b.config().patches().clone();
+        b.pull(&all, String::new());
+        a.share_board(true).unwrap();
+        talk(&[&a, &b]);
+        assert_eq!((now(&b), names(&b)), (("FT8".into(), 1), vec!["Default".into(), "FT8*".into()]));
+        // A new name that is taken by a board of the PC itself: both stay.
+        a.rename_board("Contest").unwrap();
+        b.save_board_as("Contest", false).unwrap();
+        talk(&[&a, &b]);
+        assert_eq!(names(&b), ["Contest (this PC)", "Contest*", "Default"]);
+        // And no longer for all: everybody keeps the cords.
+        a.share_board(false).unwrap();
+        talk(&[&a, &b]);
+        assert_eq!((names(&a), names(&b)), (vec!["Contest".into(), "Default".into()], vec!["Contest".into(), "Contest (this PC)".into(), "Default".into()]));
+        assert!(b.config().shared.current().is_none());
+
+        // Made on both while they could not reach each other.
+        a.save_board_as("SSB", true).unwrap();
+        b.save_board_as("SSB", true).unwrap();
+        b.patch(Source::Tone, Dest::Silent).unwrap();
+        let cords = now(&b).1;
+        talk(&[&a, &b]);
+        assert_eq!((now(&a), now(&b)), (("SSB".into(), 0), ("SSB".into(), cords)));
+        assert_eq!(a.config().shared, b.config().shared);
+    }
+
+    #[test]
+    fn a_switch_from_another_pc_never_arms_or_keeps_armed() {
+        let (b, gate) = armed_board();
+        b.start_station("PI4XYZ").unwrap();
+        b.set_transmitter(&radio(), true);
+        let a = in_station("a");
+        a.save_board_as("Contest", true).unwrap();
+        b.arm(&radio());
+        assert!(gate.load(Relaxed));
+        // The new board has the same cord to the transmitter.
+        talk(&[&a, &b]);
+        assert_eq!(now(&b), ("Contest".into(), 1));
+        assert!(!gate.load(Relaxed) && b.armed().is_empty());
+        assert_eq!(told(&b), "Another PC switched the station to Contest. Radio is safe again.");
+        // A click that was on its way does not arm the new board.
+        b.arm(&radio());
+        assert!(!gate.load(Relaxed) && told(&b).contains("arm again"));
+        *b.switched_there.lock().unwrap() = (1, None);
+        b.arm(&radio());
+        assert!(gate.load(Relaxed));
+        // News that switches nothing here leaves it alone, and so does picking the same board again.
+        a.switch_board("Default");
+        talk(&[&a, &b]);
+        a.switch_board("Contest");
+        a.rename_board("Contest CW").unwrap();
+        talk(&[&a, &b]);
+        assert!(gate.load(Relaxed) && now(&b).0 == "Contest CW");
+        a.delete_board();
+        talk(&[&a, &b]);
+        assert!(!gate.load(Relaxed));
+    }
+
+    #[test]
+    fn leaving_keeps_the_cords_and_strangers_change_nothing() {
+        let (a, b) = (in_station("a"), in_station("b"));
+        a.save_board_as("Contest", true).unwrap();
+        talk(&[&a, &b]);
+        b.patch(mic(), Dest::Silent).unwrap();
+        b.leave_station();
+        assert_eq!((now(&b), names(&b)), (("Contest".into(), 1), vec!["Contest".into(), "Default".into()]));
+        assert!(b.save_board_as("FT8", true).is_err() && b.share_board(true).is_err());
+        a.save_board_as("FT8", true).unwrap();
+        talk(&[&a, &b]);
+        assert_eq!((now(&b).0, b.config().shared.is_empty()), ("Contest".into(), true));
+        // A new key does not cost the station its boards, and who comes back finds its cords.
+        a.new_station_key().unwrap();
+        assert_eq!(names(&a), ["Contest*", "Default", "FT8*"]);
+        b.start_station("PI4XYZ").unwrap();
+        a.switch_board("Contest");
+        talk(&[&a, &b]);
+        assert_eq!((now(&b), names(&b)), (("Contest".into(), 1), vec!["Contest*".into(), "Default".into(), "FT8*".into()]));
+        a.start_station("Another").unwrap();
+        assert_eq!(names(&a), ["Contest", "Default", "FT8"]);
+    }
+
+    #[test]
+    fn a_station_has_twenty_boards_at_most() {
+        let a = in_station("a");
+        for i in 0..20 {
+            a.save_board_as(&format!("B{i}"), true).unwrap();
+        }
+        assert!(a.save_board_as("One more", true).unwrap_err().contains("20 boards"));
+        a.save_board_as("Own", false).unwrap();
+        assert!(a.share_board(true).is_err());
     }
 
     #[test]
     fn boards_have_unique_names_and_a_deleted_one_can_come_back() {
         let b = board();
-        assert!(b.save_board_as(" default ").is_err() && b.save_board_as(" ").is_err());
-        b.save_board_as("FT8").unwrap();
+        assert!(b.save_board_as(" default ", false).is_err() && b.save_board_as(" ", false).is_err());
+        b.save_board_as("FT8", false).unwrap();
         b.patch(mic(), to_b()).unwrap();
         b.delete_board();
         {
@@ -1065,7 +1394,7 @@ mod tests {
         let (lines, resting) = offered(&b);
         assert_eq!((lines[0].label.as_str(), lines[0].title.as_str()), ("Mic", "Radio receive"));
         assert!(lines[0].color.is_some() && lines[0].color != lines[1].color && resting.is_empty());
-        b.save_board_as("FT8").unwrap();
+        b.save_board_as("FT8", false).unwrap();
         let p = b.config().patches()[0].clone();
         b.pull(&[p], String::new());
         let (lines, resting) = offered(&b);
@@ -1095,7 +1424,7 @@ mod tests {
         assert_eq!(b.config().patches().len(), 3);
 
         // On another board the line rests for the one PC only.
-        b.save_board_as("FT8").unwrap();
+        b.save_board_as("FT8", false).unwrap();
         b.pull(&[Patch { from: mic(), to: to_c }], String::new());
         let offers = b.offered();
         assert!(offers["b"].resting.is_empty());
@@ -1142,7 +1471,7 @@ mod tests {
         let b = board();
         b.set_source(&mic(), SourceSettings { gain_db: 6.0, ..SourceSettings::default() });
         b.patch(mic(), to_b()).unwrap();
-        b.save_board_as("FT8").unwrap();
+        b.save_board_as("FT8", false).unwrap();
         let halves = [Source::Left("Mic".into()), Source::Right("Mic".into())];
         b.set_split("Mic", true);
         assert!(b.config().boards.iter().all(|x| x.patches.is_empty()));
@@ -1183,7 +1512,7 @@ mod tests {
         there.on_greeting(Kind::Answer, &answer[wire::HEAD..], from, 0);
         let session = b.link.lock().unwrap().sessions()[0].clone();
         let line = Line { label: "Mic".into(), title: "Voice".into(), color: Some(3), stream: 1 };
-        let hello = |lines| Message::Hello { name: "A".into(), hears: true, shows: true, lines, resting: vec![], version: String::new() };
+        let hello = |lines| Message::Hello { name: "A".into(), hears: true, shows: true, lines, resting: vec![], version: String::new(), boards: Shared::default() };
         let tell = |lines| b.link.lock().unwrap().on_message(&session, hello(lines), from, now_ns());
         tell(vec![line.clone()]);
         b.set_transmitter(&radio(), true);

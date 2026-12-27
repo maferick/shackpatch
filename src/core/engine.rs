@@ -17,7 +17,7 @@ use crate::drift::DriftController;
 use crate::jitter::{Insert, JitterBuffer, Read};
 use crate::packet::Packet;
 use crate::resample::Resampler;
-use crate::seq::SeqTracker;
+use crate::seq::{Arrival, SeqTracker};
 use crate::stats::PlayoutStats;
 use crate::{WIRE_CHANNELS, WIRE_RATE};
 
@@ -44,6 +44,10 @@ pub struct Intake {
     pub seq: SeqTracker,
     /// Totals of streams that came before the current one: (unique, lost, reordered, duplicate).
     past: [u64; 4],
+    /// Packets of which only the second copy came.
+    pub rescued: u64,
+    /// Number of the first packet of this stream.
+    first: u32,
     pub streams: u64,
     /// Packets from another sender, or in a format this version cannot play.
     pub rejected: u64,
@@ -60,6 +64,8 @@ impl Intake {
             last_ns: 0,
             seq: SeqTracker::default(),
             past: [0; 4],
+            rescued: 0,
+            first: 0,
             streams: 0,
             rejected: 0,
             queue_full: 0,
@@ -84,18 +90,31 @@ impl Intake {
             self.current = Some(packet.stream_id);
             self.ended = false;
             self.streams += 1;
+            self.first = packet.seq;
         }
         self.last_ns = now_ns;
         if packet.is_end() {
             // Sent several times, so it is kept out of the loss counting.
             self.ended = true;
+        } else if self.seq.on_packet(packet.seq) == Arrival::Duplicate {
+            // Nothing new for the audio side, and arriving late says nothing about the timing. A
+            // first copy that comes after the second was slow and not lost.
+            self.rescued -= (!packet.is_again() && self.rescued > 0) as u64;
+            return false;
         } else {
-            self.seq.on_packet(packet.seq);
+            // Copies of what was sent before this PC listened saved nothing.
+            let since_start = packet.seq.wrapping_sub(self.first) as i32 > 0;
+            self.rescued += (packet.is_again() && since_start) as u64;
         }
         if self.queue.push(Arrived { at_ns: now_ns, packet }).is_err() {
             self.queue_full += 1;
         }
         is_new
+    }
+
+    /// Packets that did not come at all, not even as a second copy.
+    pub fn lost_for_good(&self) -> u64 {
+        self.past[1] + self.seq.lost_for_good()
     }
 
     /// (unique received, lost, reordered, duplicate) over all streams.
@@ -288,7 +307,9 @@ impl Playout {
             }
             Insert::Stored | Insert::Duplicate => {}
         }
-        self.schedule.on_packet(p.position + p.len as u64, p.len, a.at_ns);
+        if !p.is_again() || self.schedule.is_empty() {
+            self.schedule.on_packet(p.position + p.len as u64, p.len, a.at_ns);
+        }
         self.frame = p.len as f64;
     }
 
@@ -410,6 +431,85 @@ mod tests {
         // Only the truly lost packets are concealed: 480 samples each.
         let concealed = s.stats.concealed.load(Relaxed);
         assert!((38 * 480..=40 * 480).contains(&concealed), "{concealed}");
+    }
+
+    /// Sends everything twice if asked. `lost` gets the number of a datagram and when it leaves.
+    fn over_a_poor_network(twice: bool, lost: impl Fn(u64, u64) -> bool) -> Sim {
+        with_slow_copies(twice, 300_000, lost)
+    }
+
+    /// The copies take `slow_ns` longer on the way than the first ones.
+    fn with_slow_copies(twice: bool, slow_ns: u64, lost: impl Fn(u64, u64) -> bool) -> Sim {
+        let mut s = Sim::new(61.0, 30.0, 2.0, 40.0);
+        let mut copies = crate::twice::Twice::default();
+        let mut all = vec![];
+        for (at, p) in std::mem::take(&mut s.packets) {
+            if twice {
+                copies.add(&p, at);
+            }
+            all.push((at, p));
+        }
+        while let Some(p) = copies.due(u64::MAX) {
+            let first = all[p.seq as usize].0;
+            all.push((first + crate::twice::LATER_NS + slow_ns, p));
+        }
+        all.sort_by_key(|p| p.0);
+        s.packets = all.into_iter().zip(0..).filter(|((at, _), i)| !lost(*i, *at)).map(|(p, _)| p).collect();
+        s.run(60.0);
+        s
+    }
+
+    fn gaps(s: &Sim) -> u64 {
+        s.stats.concealed.load(Relaxed) / 480
+    }
+
+    #[test]
+    fn a_second_copy_fills_nearly_all_single_losses() {
+        for percent in [1.0, 3.0, 5.0] {
+            let lost = |i: u64, _| noise(i + 7) < percent / 100.0;
+            let (once, twice) = (over_a_poor_network(false, lost), over_a_poor_network(true, lost));
+            let expected = 6000.0 * percent / 100.0;
+            assert!((gaps(&once) as f64 - expected).abs() < expected * 0.4, "{percent}%: {}", gaps(&once));
+            // Both copies are lost with a chance of a few in ten thousand.
+            assert!(gaps(&twice) as f64 <= 3.0 + 2.5 * expected * percent / 100.0, "{percent}%: {}", gaps(&twice));
+            assert!((twice.intake.rescued as f64 - expected).abs() < expected * 0.4);
+            assert_eq!(once.intake.rescued, 0);
+            for s in [&once, &twice] {
+                assert!(s.intake.lost_for_good().abs_diff(gaps(s)) <= 1);
+                assert_eq!((s.underruns(), s.stats.resyncs.load(Relaxed), s.stats.late.load(Relaxed)), (0, 0, 0));
+            }
+            println!("{percent}% lost: {} gaps once, {} twice, {} rescued", gaps(&once), gaps(&twice), twice.intake.rescued);
+        }
+    }
+
+    #[test]
+    fn there_is_time_left_when_the_second_copy_comes() {
+        let lost = |i: u64, _| noise(i + 7) < 0.03;
+        let gaps_if_slower = [0, 10, 30].map(|ms| gaps(&with_slow_copies(true, ms * 1_000_000, lost)));
+        // This is why the copy goes one packet later and not two.
+        assert!(gaps_if_slower[1] <= gaps_if_slower[0] + 3 && gaps_if_slower[2] > 50, "{gaps_if_slower:?}");
+    }
+
+    #[test]
+    fn a_burst_longer_than_the_spacing_is_still_a_gap() {
+        // Out for 8 ms, 25 ms and 45 ms, every second.
+        for (ms, least, most) in [(8, 0, 0), (25, 1, 2), (45, 3, 4)] {
+            let out = |_, at: u64| at % 1_000_000_000 < ms * 1_000_000;
+            let s = over_a_poor_network(true, out);
+            // Not the gaps that are heard, because after 45 ms the buffer is empty as well.
+            let each = s.intake.lost_for_good() as f64 / 59.0;
+            assert!((least as f64 - 0.3..=most as f64 + 0.3).contains(&each), "{ms} ms: {each} packets");
+        }
+    }
+
+    #[test]
+    fn a_second_copy_changes_neither_delay_nor_speed_nor_counts() {
+        let (once, twice) = (over_a_poor_network(false, |_, _| false), over_a_poor_network(true, |_, _| false));
+        assert_eq!(once.out, twice.out);
+        assert_eq!(once.ppm, twice.ppm);
+        assert_eq!((twice.intake.totals()[1], twice.intake.lost_for_good(), twice.intake.rescued), (0, 0, 0));
+        assert_eq!(twice.intake.totals()[0], once.intake.totals()[0]);
+        assert_eq!(twice.stats.late.load(Relaxed), 0);
     }
 
     #[test]

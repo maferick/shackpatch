@@ -7,7 +7,7 @@ How ShackPatch keeps sound away from your transmitter until you say so, and what
 An output marked as transmitter has a red frame and stays silent until you click **Transmit, safe**
 on it, which then turns to **Transmit, armed**. It goes back to safe when:
 
-- ShackPatch starts, or you change to another board;
+- ShackPatch starts, or the board changes, also when another PC of the station picked it;
 - its cord is pulled, or another one is plugged in;
 - a PC that sends sound to it closes ShackPatch or leaves the station, or no sound arrives for ten
   seconds;

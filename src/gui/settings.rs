@@ -94,6 +94,16 @@ impl Window {
                 note(ui, &text);
             }
 
+            title(ui, "Sound to the other PCs");
+            let mut twice = s.config.send_twice;
+            let r = ticks(ui, |ui| ui.checkbox(&mut twice, "Send everything twice"));
+            self.mark("send twice", r.rect);
+            if r.changed() {
+                self.board.change(|c| c.send_twice = twice);
+            }
+            note(ui, "If some of the sound gets lost on the way, the second copy fills the gap. This helps on a poor network, such as Wi-Fi. When both copies get lost you still hear a gap, and it does not help a PC that is too busy.");
+            note(ui, "It doubles the network traffic: about 1.6 megabit per second for each line, instead of 0.8. Lines that arrive here are up to the PC that sends them.");
+
             title(ui, "Cables on this PC");
             self.cable_overview(ui, s);
 

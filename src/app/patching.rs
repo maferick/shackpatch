@@ -22,6 +22,7 @@ use shackpatch::engine::{Intake, Playout, receiver};
 use shackpatch::link::Status;
 use shackpatch::packetizer::Packetizer;
 use shackpatch::stats::PlayoutStats;
+use shackpatch::twice::Twice;
 
 use super::board::{Board, PatchView, State, Why};
 use super::config::{Channel, Config, Dest, Patch, Source, SourceSettings, random};
@@ -72,8 +73,12 @@ pub struct Flow {
     /// Packets of an incoming line.
     pub received: AtomicU64,
     pub lost: AtomicU64,
+    /// Packets of which only the second copy came.
+    pub rescued: AtomicU64,
     /// Packets sent over the network, and packets that could not be sent.
     sent: AtomicU64,
+    /// How many of those went out a second time.
+    again: AtomicU64,
     unsent: AtomicU64,
     /// Capture glitches plus dropped samples.
     capture_loss: AtomicU64,
@@ -85,6 +90,8 @@ pub struct Flow {
 struct Knobs {
     channel: ChannelSwitch,
     gain_db: AtomicU32,
+    /// Send every packet a second time.
+    twice: AtomicBool,
 }
 
 impl Knobs {
@@ -130,6 +137,7 @@ fn pump(mut from: From, mut out: Out, stream: u32, knobs: Arc<Knobs>, flow: Arc<
     let mut packetizer = Packetizer::new(stream, FRAME, 0.0);
     let mut started = false;
     let mut stalls = Stalls::new("cord");
+    let mut copies = Twice::default();
     while !stop.load(Relaxed) {
         packetizer.set_gain_db(f32::from_bits(knobs.gain_db.load(Relaxed)));
         let now = now_ns();
@@ -150,6 +158,9 @@ fn pump(mut from: From, mut out: Out, stream: u32, knobs: Arc<Knobs>, flow: Arc<
                     Out::Network(b, pc) => {
                         let count = if b.net.send_audio(pc, p) { &flow.sent } else { &flow.unsent };
                         count.fetch_add(1, Relaxed);
+                        if knobs.twice.load(Relaxed) {
+                            copies.add(p, now);
+                        }
                     }
                     Out::Local(intake) => {
                         intake.on_packet(*p, now);
@@ -157,6 +168,7 @@ fn pump(mut from: From, mut out: Out, stream: u32, knobs: Arc<Knobs>, flow: Arc<
                 }
             });
         }
+        send_copies(&mut copies, &out, &flow, now);
         if let From::Device(t) = &from {
             flow.capture_loss.store(t.losses(), Relaxed);
             if t.failed() {
@@ -167,12 +179,20 @@ fn pump(mut from: From, mut out: Out, stream: u32, knobs: Arc<Knobs>, flow: Arc<
         sleep(Duration::from_millis(1));
         stalls.beat(1_000_000);
     }
+    // The last copies do not wait for their time.
+    send_copies(&mut copies, &out, &flow, u64::MAX);
     if let Out::Network(b, pc) = out {
         // Tells the far side that this silence is intended. Repeated because UDP may lose one.
         for _ in 0..3 {
             b.net.send_audio(&pc, packetizer.end());
             sleep(Duration::from_millis(2));
         }
+    }
+}
+
+fn send_copies(copies: &mut Twice, out: &Out, flow: &Flow, now: u64) {
+    while let (Out::Network(b, pc), Some(p)) = (out, copies.due(now)) {
+        flow.again.fetch_add(b.net.send_audio(pc, &p) as u64, Relaxed);
     }
 }
 
@@ -252,6 +272,7 @@ impl Running {
             board.sending.lock().unwrap().insert(line.clone(), stream);
             run.offered_as = Some(line);
         }
+        knobs.twice.store(twice(board, config, &patch.to), Relaxed);
         let stop = run.stop.clone();
         run.threads.push(spawn(move || pump(from, out, stream, knobs, flow, stop)));
         Ok(run)
@@ -300,10 +321,12 @@ impl Running {
             let mut n = vec![];
             if comes_in {
                 n.push(("Packets received", received.to_string()));
+                n.push(("Saved by the second copy", flow.rescued.load(Relaxed).to_string()));
                 n.push(("Lost on the way", lost.to_string()));
                 n.push(("Too late to play", late.to_string()));
             } else if goes_out {
                 n.push(("Packets sent", flow.sent.load(Relaxed).to_string()));
+                n.push(("Sent a second time", flow.again.load(Relaxed).to_string()));
                 n.push(("Could not be sent", flow.unsent.load(Relaxed).to_string()));
             }
             if !goes_out {
@@ -329,6 +352,13 @@ impl Running {
             numbers: self.numbers.clone(),
         }
     }
+}
+
+/// Whether sound to this destination goes out twice.
+fn twice(board: &Board, config: &Config, to: &Dest) -> bool {
+    let to_old = config.test.as_ref().is_some_and(|t| t.twice_to_old);
+    let takes = |pc: &String| to_old || board.link.lock().unwrap().takes_twice(pc);
+    config.send_twice && matches!(to, Dest::Pc(pc) if takes(pc))
 }
 
 /// Whether the device of this source is there now.
@@ -458,6 +488,7 @@ pub fn run(board: &Arc<Board>) {
             }
             let view = if let Some(r) = running.get_mut(patch) {
                 r.knobs.set(config.settings_for(&patch.from));
+                r.knobs.twice.store(twice(board, &config, &patch.to), Relaxed);
                 let idle = match &patch.from {
                     Source::Line(pc, l) => board.line_idle(pc, l),
                     _ => None,

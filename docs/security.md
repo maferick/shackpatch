@@ -28,6 +28,10 @@ afterwards.
   waste your code with wrong tries. They still do not get in.
 - **A member PC in the wrong hands.** Whoever controls it is a member and can do what it can,
   including pretending to be another member. The same goes for someone at the keyboard.
+- **Other members.** They can do more to each other than send sound. Any member can switch all PCs to
+  another station board, and rename or delete one, on every PC. It cannot see or change the cords on
+  another PC, and it cannot arm a transmitter there: a switch makes every transmitter safe. But the
+  cords you keep on a station board start when a member picks it.
 - **The settings file, for the same Windows user.** Windows locks the station key in
   `shackpatch.json` to your account on that PC. On another PC the file is no use. But another program
   that runs under your own account can open it.
@@ -105,10 +109,29 @@ key as pre-shared key and `ShackPatch 2 session` as prologue.
   the window (more than about 4000 back), is dropped before decryption. The window only moves after
   the tag proves right.
 - Inside, one byte tells sound (2) from messages (1). Messages are JSON: the twice-a-second state,
-  which holds the PC's name and program version, its lines and their names, and a goodbye.
+  which holds the PC's name and program version, its lines and their names, and the boards of the
+  station, and a goodbye.
+- A second copy of a sound packet is a datagram of its own, with its own counter. The sound packet
+  inside has the same number as the first, so the receiver uses only one.
 - Sound is not compressed, so packet size does not depend on what is said. When it is sent does.
 
 An address is only believed when a message with a valid tag came from it.
+
+### Boards of the station
+
+- Every hello carries the list of station boards (id, name, whether it ended, time of the last change) and
+  the last pick (board, time, id of the PC). Each PC keeps the latest of each. Cords and names of devices
+  are not in it, except for the lines a PC offers to the receiver anyway.
+- It is only read after the tag proved right, in a session with a member. A PC that left, or was shut out
+  by a new station key, has no such session. **Forget** alone does not shut a PC out: with the old key
+  it becomes a member again when it comes back, and can then switch boards like any other.
+- Names are cut to 30 characters, without control characters and those that turn text around. A
+  station has 20 boards at most, and what is more than 40 after PCs were apart is ignored. The last 40 that
+  ended are remembered, so that a PC that was off does not bring them back.
+- Times are the clocks of the PCs, but always later than what a PC has seen. A member that claims
+  a time in the far future wins until the others change something themselves, which is then later still.
+- A switch from another PC closes every transmitter's gate before the new cords are in, and for one
+  second after it, arming is refused, in case the click was meant for the board before.
 
 ### Joining with a code
 
@@ -162,7 +185,8 @@ Messages of version 0.1 (`SHKC`) are read for the name, to say that an older ver
 
 ### Known limits
 
-- Members are equal, and one can imitate another.
+- Members are equal, and one can imitate another. One that goes wrong can keep switching the boards of
+  all. A new station key stops it.
 - `snow` does not wipe its keys from memory when a session ends.
 - Strangers can fill the list of PCs seen nearby with invented ones, so that a real one does not show
   up while they do.

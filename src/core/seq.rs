@@ -1,6 +1,9 @@
 //! Tracks sequence numbers of one stream to count lost, reordered and duplicated packets.
 
 const WINDOW: usize = 1024;
+/// A packet that is missing among this many of the newest ones may still be on its way, out of
+/// order or as a second copy. It is not counted as lost yet.
+const MAY_COME: u32 = 5;
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum Arrival {
@@ -74,6 +77,13 @@ impl SeqTracker {
         self.expected.saturating_sub(self.unique)
     }
 
+    /// The same without those that may still come.
+    pub fn lost_for_good(&self) -> u64 {
+        let recent = (MAY_COME as u64).min(self.expected) as u32;
+        let open = (0..recent).filter(|i| !self.seen[self.highest.wrapping_sub(*i) as usize % WINDOW]).count();
+        self.lost().saturating_sub(open as u64)
+    }
+
     pub fn unique(&self) -> u64 {
         self.unique
     }
@@ -91,6 +101,17 @@ mod tests {
         use Arrival::*;
         assert_eq!(got, [InOrder, InOrder, Reordered, InOrder, Duplicate, InOrder]);
         assert_eq!((t.lost(), t.reordered, t.duplicates, t.unique()), (1, 1, 1, 5));
+    }
+
+    #[test]
+    fn a_packet_is_only_lost_when_it_cannot_come_any_more() {
+        let mut t = SeqTracker::default();
+        let mut lost = vec![];
+        for s in [u32::MAX - 1, 0, 1, u32::MAX, 3, 4, 5, 6, 7, 8] {
+            t.on_packet(s);
+            lost.push((t.lost(), t.lost_for_good()));
+        }
+        assert_eq!(lost, [(0, 0), (1, 0), (1, 0), (0, 0), (1, 0), (1, 0), (1, 0), (1, 0), (1, 1), (1, 1)]);
     }
 
     #[test]

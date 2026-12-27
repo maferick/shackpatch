@@ -25,6 +25,10 @@ pub struct Schedule {
 }
 
 impl Schedule {
+    pub fn is_empty(&self) -> bool {
+        self.packets == 0
+    }
+
     pub fn on_packet(&mut self, end_position: u64, len: usize, at_ns: u64) {
         self.newest_offset = at_ns as f64 - end_position as f64 * NS_PER_SAMPLE;
         if self.packets == 0 {

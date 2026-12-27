@@ -4,7 +4,7 @@
 //! |--------|------|-----------------------------------------|
 //! | 0      | u32  | magic `SHKL`                            |
 //! | 4      | u8   | version                                 |
-//! | 5      | u8   | flags (bit 0: end of stream)            |
+//! | 5      | u8   | flags (bit 0: end, bit 1: second copy)  |
 //! | 6      | u16  | channel count                           |
 //! | 8      | u32  | stream id, random per sender run        |
 //! | 12     | u32  | sequence number, +1 per packet          |
@@ -21,6 +21,8 @@ pub const HEADER_LEN: usize = 32;
 pub const MAX_SAMPLES: usize = 680;
 pub const MAX_PACKET: usize = HEADER_LEN + MAX_SAMPLES * 2;
 pub const FLAG_END: u8 = 1;
+/// The same sound was sent before, see `twice`. Versions before 0.4 do not look at this.
+pub const FLAG_AGAIN: u8 = 2;
 
 /// A decoded packet. Fixed size, so it can travel through a lock-free queue without allocating.
 #[derive(Clone, Copy, Debug)]
@@ -57,6 +59,10 @@ impl Packet {
 
     pub fn is_end(&self) -> bool {
         self.flags & FLAG_END != 0
+    }
+
+    pub fn is_again(&self) -> bool {
+        self.flags & FLAG_AGAIN != 0
     }
 
     /// Writes the packet to `out` and returns the number of bytes used.
