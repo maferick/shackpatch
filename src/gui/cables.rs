@@ -13,7 +13,7 @@ const GET_CABLE: &str = "https://vb-audio.com/Cable/";
 const SOUND_SETTINGS: &str = "ms-settings:sound";
 
 /// "A, B and C"
-fn listed(names: &[String]) -> String {
+pub fn listed(names: &[String]) -> String {
     match names {
         [] => String::new(),
         [one] => one.clone(),
@@ -114,10 +114,12 @@ impl Snapshot {
             Problem::Default => {
                 let air = if let Some(t) = out.iter().find(|p| self.config.is_transmitter(&p.to)) {
                     format!(" They go on air when {} is armed.", self.dest_name(&t.to))
-                } else if out.iter().any(|p| p.to == Dest::Peer) {
-                    format!(" They also go to {}, and on air if they reach a transmitter there.", self.peer_name())
                 } else {
-                    String::new()
+                    let away = out.iter().filter(|p| matches!(p.to, Dest::Pc(_)));
+                    match &away.map(|p| self.dest_name(&p.to)).collect::<Vec<_>>()[..] {
+                        [] => String::new(),
+                        pcs => format!(" They also go to {}, and on air if they reach a transmitter there.", listed(pcs)),
+                    }
                 };
                 format!(
                     "Windows plays all its sounds into this cable, because it is the default playback device.{air} \
@@ -284,7 +286,7 @@ mod tests {
     use shackpatch::wire::Age;
 
     use super::*;
-    use crate::app::board::LinkView;
+    use crate::app::board::{LinkView, PatchView, PcView, State, Why};
     use crate::app::cables::{Cables, End, pair};
     use crate::app::config::{Config, Patch};
 
@@ -304,12 +306,9 @@ mod tests {
             config,
             link: LinkView {
                 station: None,
-                status: Status::NoPeer,
-                other: None,
                 members: vec![],
-                other_age: Age::Same,
+                absent: vec![],
                 found: vec![],
-                lines: vec![],
                 adding: None,
                 joining: None,
             },
@@ -371,13 +370,39 @@ mod tests {
     }
     #[test]
     fn the_strip_says_which_pc_has_the_older_shackpatch() {
-        let mut s = pc(&[], vec![]);
-        s.link.status = Status::Looking;
-        s.link.other_age = Age::Newer;
-        assert_eq!(s.line_text().0, "the other PC runs a newer ShackPatch than this PC");
-        s.link.other_age = Age::Older;
-        assert_eq!(s.line_text().0, "the other PC runs an older ShackPatch than this PC");
-        s.link.other_age = Age::Same;
-        assert_eq!(s.line_text().0, "Looking for the other PC…");
+        let s = pc(&[], vec![]);
+        let mut other = member("b", "RADIO-PC");
+        other.status = Status::Looking;
+        let mut says = |age| {
+            other.age = age;
+            s.line_text(&other).0
+        };
+        assert_eq!(says(Age::Newer), "RADIO-PC runs a newer ShackPatch than this PC");
+        assert_eq!(says(Age::Older), "RADIO-PC runs an older ShackPatch than this PC");
+        assert_eq!(says(Age::Same), "Looking for RADIO-PC…");
+        other.status = Status::ShowsAnother;
+        other.version = Some("0.2.0".into());
+        assert_eq!(s.line_text(&other).0, "Update RADIO-PC: 0.2.0 links to one PC at a time");
+    }
+
+    fn member(id: &str, name: &str) -> PcView {
+        PcView { id: id.into(), name: name.into(), status: Status::Linked, age: Age::Same, lines: vec![], version: None }
+    }
+
+    #[test]
+    fn with_several_pcs_everything_says_which_one() {
+        let voice = |pc: &str| Source::Line(pc.into(), "Voice".into());
+        let out = Dest::Playback("Speakers".into());
+        let mut s = pc(&[], vec![(voice("b"), out.clone()), (voice("c"), out), (Source::Tone, Dest::Pc("c".into()))]);
+        s.link.members = vec![member("b", "RADIO-PC")];
+        assert_eq!((s.several(), s.short_title(&voice("b"))), (false, "Voice".into()));
+        s.link.members.push(PcView { status: Status::Looking, ..member("c", "LAPTOP") });
+        assert_eq!([voice("b"), voice("c")].map(|v| s.short_title(&v)), ["Voice from RADIO-PC", "Voice from LAPTOP"]);
+        assert_eq!(s.incoming(&s.link.members[1]).len(), 1);
+        assert_eq!(s.outgoing(&s.link.members[0]).len(), 0);
+        for (p, state) in s.config.patches().clone().into_iter().zip([State::Live, State::Waiting(Why::OtherPc), State::Waiting(Why::OtherPc)]) {
+            s.patches.insert(p, PatchView { state, level_db: 0.0, out_db: 0.0, trouble: false, numbers: vec![] });
+        }
+        assert!(s.summary().0.contains("2 waiting for LAPTOP."), "{}", s.summary().0);
     }
 }

@@ -85,7 +85,7 @@ impl Window {
 
     fn name_field(&mut self, ui: &mut Ui, key: &str, windows: &str, usual: &str) {
         ui.label("Your name for it");
-        let edit = TextEdit::singleline(&mut self.alias).hint_text(usual).char_limit(40);
+        let edit = TextEdit::singleline(&mut self.alias).id(Id::unique("alias")).hint_text(usual).char_limit(40);
         let r = ui.add(edit.desired_width(f32::INFINITY));
         self.mark("alias", r.rect);
         if r.changed() {
@@ -308,7 +308,7 @@ impl Window {
 
     fn name_board(&mut self, ui: &mut Ui, n: Naming) {
         ui.label(if n == Naming::New { "Name of the new board" } else { "New name for this board" });
-        let edit = TextEdit::singleline(&mut self.board_name).char_limit(30).hint_text("FT8");
+        let edit = TextEdit::singleline(&mut self.board_name).id(Id::unique("board name")).char_limit(30).hint_text("FT8");
         let r = ui.add(edit.desired_width(f32::INFINITY));
         self.mark("board name", r.rect);
         let entered = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));

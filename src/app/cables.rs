@@ -553,9 +553,9 @@ mod tests {
         let c = cable();
         assert!(c.problems(&[]).is_empty());
         assert!(c.problems(&[cord(radio.clone(), Dest::Playback(IN.into()))]).is_empty());
-        let out = [cord(Source::Capture(OUT.into()), Dest::Peer), cord(Source::Capture(OUT.into()), Dest::Silent)];
+        let out = [cord(Source::Capture(OUT.into()), Dest::Pc("b".into())), cord(Source::Capture(OUT.into()), Dest::Silent)];
         assert!(c.problems(&out).is_empty());
-        assert!(c.is_free(&[cord(radio, Dest::Peer)]));
+        assert!(c.is_free(&[cord(radio, Dest::Pc("b".into()))]));
         assert!(!c.is_free(&out));
     }
 
@@ -563,15 +563,15 @@ mod tests {
     fn both_ends_and_loops_are_noticed() {
         let into = |s| cord(s, Dest::Playback(IN.into()));
         let c = cable();
-        let radio = Source::Line("Radio".into());
-        assert_eq!(c.problems(&[into(radio), cord(Source::Left(OUT.into()), Dest::Peer)]), [Problem::BothEnds]);
+        let radio = Source::Line("b".into(), "Radio".into());
+        assert_eq!(c.problems(&[into(radio), cord(Source::Left(OUT.into()), Dest::Pc("b".into()))]), [Problem::BothEnds]);
         assert_eq!(c.problems(&[into(Source::Capture(OUT.into()))]), [Problem::Loop]);
         assert_eq!(c.problems(&[into(Source::Loopback(IN.into()))]), [Problem::Loop]);
     }
 
     #[test]
     fn two_cords_into_one_cable_are_mixed() {
-        let (a, b) = (Source::Line("Radio".into()), Source::Capture("Mic".into()));
+        let (a, b) = (Source::Line("b".into(), "Radio".into()), Source::Capture("Mic".into()));
         let patches = [a.clone(), b.clone()].map(|s| cord(s, Dest::Playback(IN.into())));
         assert_eq!(cable().problems(&patches), [Problem::Mixed(vec![a, b])]);
     }

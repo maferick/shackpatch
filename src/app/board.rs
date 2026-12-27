@@ -1,5 +1,5 @@
 //! The switchboard behind the window: holds the settings and the wanted patches, and hands them
-//! to two sets of background threads, `net` (the other PC) and `patching` (sound devices).
+//! to two sets of background threads, `net` (the other PCs) and `patching` (sound devices).
 //!
 //! "Board" here is the whole switchboard. The user's boards, named sets of cords, are the
 //! `SavedBoard`s in the settings; one of them is in use.
@@ -17,14 +17,14 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use shackpatch::control::{Goodbye, Line};
-use shackpatch::link::{Found, Link, Status};
+use shackpatch::link::{Found, Link, MAX_PCS, Offer, Status};
 use shackpatch::pairing::{self, Host, HostState, Join, Refusal, SavedMember, Welcome, random_code};
 use shackpatch::release::Feed;
 use shackpatch::secure::StationKey;
 use shackpatch::wire::{Age, Kind};
 
 use super::cables::{self, Cables};
-use super::config::{Config, DeviceSettings, Dest, Patch, SavedBoard, SavedPeer, SavedStation, Source, SourceSettings};
+use super::config::{Config, DeviceSettings, Dest, Patch, SavedBoard, SavedStation, Source, SourceSettings};
 use super::firewall::{self, Verdict};
 use super::net::Net;
 use super::transmit::Transmitters;
@@ -33,9 +33,9 @@ use super::{now_ns, patching, secret};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Why {
-    /// The other PC is not linked, or its line has gone.
+    /// The PC at the other end is not linked, or its line has gone.
     OtherPc,
-    /// The other PC has this line on a board it is not using now.
+    /// That PC has this line on a board it is not using now.
     OtherBoard,
     SourceUnplugged,
     DestUnplugged,
@@ -118,13 +118,13 @@ pub struct Board {
     /// An address typed by hand, where broadcasts do not reach.
     pub look_at: Mutex<Option<SocketAddr>>,
     pub cables: Mutex<Cables>,
-    /// Stream ids of the lines being sent, by label.
-    pub sending: Mutex<BTreeMap<String, u32>>,
+    /// Stream ids of the lines being sent, by the PC they go to and their label.
+    pub sending: Mutex<BTreeMap<(String, String), u32>>,
     transmitters: Transmitters,
     /// Sources whose level the window shows.
     pub watch: Mutex<BTreeSet<Source>>,
     undo: Mutex<Option<(Undo, String, Instant)>>,
-    /// Cords that went because the other PC pulled their line, in case it changes its mind.
+    /// Cords that went because another PC pulled their line, in case it changes its mind.
     pulled_there: Mutex<Vec<(Patch, Instant)>>,
     pub updates: Updates,
     /// Things to tell the user once.
@@ -135,34 +135,41 @@ pub struct Board {
     wake: (Mutex<bool>, Condvar),
 }
 
+/// Another PC, as the window shows it.
 #[derive(Clone)]
-pub struct MemberView {
+pub struct PcView {
     pub id: String,
     pub name: String,
     pub status: Status,
+    /// Whether it speaks an older or newer language.
+    pub age: Age,
+    /// What arrives from it.
+    pub lines: Vec<Line>,
     /// The version it runs, while it is on. Empty if it is too old to say.
     pub version: Option<String>,
 }
 
-/// Everything about the station and the other PC that the window shows.
+/// Everything about the station that the window shows.
 #[derive(Clone)]
 pub struct LinkView {
     /// Name of the station, if this PC is in one.
     pub station: Option<String>,
-    /// Status of the PC on the board.
-    pub status: Status,
-    /// Id of the PC on the board.
-    pub other: Option<String>,
-    /// All members except this PC.
-    pub members: Vec<MemberView>,
-    /// Whether the PC on the board speaks an older or newer language.
-    pub other_age: Age,
+    /// All members except this PC, by name.
+    pub members: Vec<PcView>,
+    /// PCs that are not in the station now, but have a cord on the board.
+    pub absent: Vec<PcView>,
     pub found: Vec<Found>,
-    pub lines: Vec<Line>,
     /// The code this PC shows, and how that goes.
     pub adding: Option<(String, HostState)>,
     /// The PC whose code was typed here; why it failed, or None while it goes on.
     pub joining: Option<(String, Option<Refusal>)>,
+}
+
+impl LinkView {
+    /// The PCs that have a part of the strip.
+    pub fn pcs(&self) -> impl Iterator<Item = &PcView> {
+        self.members.iter().chain(&self.absent)
+    }
 }
 
 impl Board {
@@ -275,17 +282,24 @@ impl Board {
     }
 
     /// Plugs a cable in. Err explains why these two cannot be connected.
-    pub fn patch(&self, from: Source, to: Dest) -> Result<(), &'static str> {
+    pub fn patch(&self, from: Source, to: Dest) -> Result<(), String> {
         match (&from, &to) {
-            (Source::Line(_), Dest::Peer) => {
-                return Err("That line comes from the other PC. Sending it back would make an echo.");
+            (Source::Line(a, _), Dest::Pc(b)) if a == b => {
+                return Err(format!("That line comes from {}. Sending it back would make an echo.", self.pc_name(a)));
+            }
+            // Every PC reaches every other one directly. Without passing on there can be no loops
+            // between PCs, and the delay does not add up.
+            (Source::Line(a, _), Dest::Pc(b)) => {
+                let (a, b) = (self.pc_name(a), self.pc_name(b));
+                return Err(format!("This line comes from {a}. To send it to {b}, plug it in on {a}."));
             }
             (Source::Loopback(a), Dest::Playback(b)) if a == b => {
-                return Err("That would feed the device its own sound and howl.");
+                return Err("That would feed the device its own sound and howl.".into());
             }
             _ => {}
         }
-        let taken: Vec<u8> = self.link_view().lines.iter().filter_map(|l| l.color).collect();
+        let view = self.link_view();
+        let taken: Vec<u8> = view.members.iter().flat_map(|m| &m.lines).filter_map(|l| l.color).collect();
         self.disarm(|d| *d == to, "a cord was added");
         // Undoing a split puts whole boards back, which would lose this cord.
         self.undo.lock().unwrap().take_if(|(u, ..)| matches!(u, Undo::Split(..)));
@@ -298,6 +312,11 @@ impl Board {
         });
         self.learn_lines();
         Ok(())
+    }
+
+    /// What another PC is called.
+    fn pc_name(&self, id: &str) -> String {
+        self.config().pcs.get(id).cloned().unwrap_or_else(|| "the other PC".into())
     }
 
     fn offer_undo(&self, undo: Undo, what: String) {
@@ -492,47 +511,54 @@ impl Board {
         self.transmitters.refresh(&c);
     }
 
-    /// Why an incoming line brings nothing right now.
-    pub fn line_idle(&self, label: &str) -> Option<Why> {
+    /// Why a line from this PC brings nothing right now.
+    pub fn line_idle(&self, pc: &str, label: &str) -> Option<Why> {
         let (link, now) = (self.link.lock().unwrap(), now_ns());
-        if link.lines(now).iter().any(|l| l.label == label) {
+        if link.lines(pc, now).iter().any(|l| l.label == label) {
             None
-        } else if link.status(now) == Status::Linked && link.resting().iter().any(|r| r == label) {
+        } else if link.status_of(pc, now) == Status::Linked && link.is_resting(pc, label) {
             Some(Why::OtherBoard)
         } else {
             Some(Why::OtherPc)
         }
     }
 
-    /// The other PC pulled these lines on purpose, so their cords here go too.
-    pub fn lines_pulled(&self, labels: &[String]) {
+    /// Another PC pulled these lines on purpose, so their cords here go too.
+    pub fn lines_pulled(&self, pc: &str, labels: &[String]) {
         let gone: Vec<Patch> = {
             let c = self.config();
-            let hit = |p: &&Patch| matches!(&p.from, Source::Line(l) if labels.contains(l));
+            let hit = |p: &&Patch| matches!(&p.from, Source::Line(id, l) if id == pc && labels.contains(l));
             c.patches().iter().filter(hit).cloned().collect()
         };
         if gone.is_empty() {
             return;
         }
-        self.disarm(|d| gone.iter().any(|p| p.to == *d), "the other PC pulled the line");
+        self.disarm(|d| gone.iter().any(|p| p.to == *d), &format!("{} pulled the line", self.pc_name(pc)));
         self.change(|c| c.patches_mut().retain(|p| !gone.contains(p)));
         let now = Instant::now();
         self.pulled_there.lock().unwrap().extend(gone.into_iter().map(|p| (p, now)));
     }
 
-    pub fn other_gone(&self) {
+    /// Makes the transmitters safe that this PC had a line to. The others go on.
+    pub fn pc_gone(&self, pc: &str) {
         let c = self.config().clone();
-        let fed = |d: &Dest| c.patches().iter().any(|p| p.to == *d && matches!(p.from, Source::Line(_)));
-        self.disarm(fed, "the other PC has gone");
+        let fed = |d: &Dest| c.patches().iter().any(|p| p.to == *d && matches!(&p.from, Source::Line(id, _) if id == pc));
+        self.disarm(fed, &format!("{} has gone", self.pc_name(pc)));
     }
 
-    /// Remembers names and colours of the lines that have a cord here, for when the other PC is
-    /// off, and puts cords back when the other PC undoes its pulling.
+    fn all_gone(&self) {
+        let members = self.link.lock().unwrap().members();
+        members.iter().for_each(|m| self.pc_gone(&m.id));
+    }
+
+    /// Remembers names and colours of the lines that have a cord here, for when their PC is off,
+    /// and puts cords back when it undoes its pulling.
     pub fn learn_lines(&self) {
-        let lines = self.link_view().lines;
+        let members = self.link_view().members;
+        let lines: Vec<(&String, &Line)> = members.iter().flat_map(|m| m.lines.iter().map(|l| (&m.id, l))).collect();
         let mut back = vec![];
         self.pulled_there.lock().unwrap().retain(|(p, at)| {
-            let returned = matches!(&p.from, Source::Line(l) if lines.iter().any(|x| x.label == *l));
+            let returned = matches!(&p.from, Source::Line(pc, l) if lines.iter().any(|(id, x)| *id == pc && x.label == *l));
             if returned {
                 back.push((usize::MAX, p.clone()));
             }
@@ -543,14 +569,17 @@ impl Board {
         }
         let news: Vec<(String, DeviceSettings)> = {
             let c = self.config();
-            let used = |l: &&Line| c.patches().iter().any(|p| matches!(&p.from, Source::Line(x) if *x == l.label));
-            let update = |l: &Line| {
-                let key = Source::Line(l.label.clone()).key();
+            let update = |(id, l): &(&String, &Line)| {
+                let source = Source::Line(id.to_string(), l.label.clone());
+                if !c.patches().iter().any(|p| p.from == source) {
+                    return None;
+                }
+                let key = source.key();
                 let old = c.device(&key);
                 let new = DeviceSettings { alias: Some(l.name().into()), color: l.color.or(old.color), ..old.clone() };
                 (old != new).then_some((key, new))
             };
-            lines.iter().filter(used).filter_map(update).collect()
+            lines.iter().filter_map(update).collect()
         };
         if !news.is_empty() {
             self.change(|c| c.devices.extend(news));
@@ -576,27 +605,21 @@ impl Board {
         self.redraw();
     }
 
-    /// Puts another member on the board.
-    pub fn choose_other(&self, id: &str) {
-        self.other_gone();
-        self.link.lock().unwrap().set_other(id);
+    /// Takes a PC off the list, for one that is gone for good.
+    pub fn forget(&self, id: &str) {
+        self.pc_gone(id);
+        self.link.lock().unwrap().forget(id);
         self.remember_station();
+        self.net.publish_routes(self);
     }
 
-    /// Writes the members and the PC on the board to the settings.
+    /// Writes the members to the settings.
     pub fn remember_station(&self) {
-        let (members, other) = {
-            let link = self.link.lock().unwrap();
-            let other = link.other().map(|id| SavedPeer { id: Some(id.clone()), name: link.other_name().map(Into::into) });
-            (link.members(), other)
-        };
+        let members = self.link.lock().unwrap().members();
         self.change(|c| {
+            c.know(&members);
             if let Some(s) = &mut c.station {
                 s.members = members;
-            }
-            // Keeps the last name when nobody is left, for the cords that wait for it.
-            if other.is_some() {
-                c.peer = other;
             }
         });
     }
@@ -606,13 +629,14 @@ impl Board {
     /// keep the key safe.
     fn enter(&self, key: StationKey, name: String, members: Vec<SavedMember>, bye: Goodbye) -> Result<()> {
         let protected = secret::protect(key.bytes())?;
-        self.other_gone();
+        self.all_gone();
         self.net.send_byes(self, bye);
-        // The PC on the board stays the same if it is in this station too.
-        let other = self.config().peer.as_ref().and_then(|p| p.id.clone());
-        self.link.lock().unwrap().enter(key, members.clone(), other);
+        self.link.lock().unwrap().enter(key, members.clone());
         self.seen.lock().unwrap().key_error = None;
-        self.change(|c| c.station = Some(SavedStation { name, key: protected, members, new_key_by: None }));
+        self.change(|c| {
+            c.station = Some(SavedStation { name, key: protected, members, new_key_by: None });
+            c.unpaired = None;
+        });
         self.remember_station();
         self.net.publish_routes(self);
         Ok(())
@@ -633,32 +657,39 @@ impl Board {
     }
 
     pub fn leave_station(&self) {
-        self.other_gone();
+        self.all_gone();
         self.net.send_byes(self, Goodbye::Leaving);
         *self.pairing.lock().unwrap() = Pairing::default();
         self.link.lock().unwrap().leave();
         self.net.publish_routes(self);
         self.seen.lock().unwrap().key_error = None;
-        self.change(|c| (c.station, c.peer) = (None, None));
+        self.change(|c| {
+            c.station = None;
+            c.know(&[]);
+        });
     }
 
-    /// Another member started over with a new key and left us behind.
-    pub fn key_replaced_by(&self, name: String) {
+    /// Another member started over with a new key and left us behind. None: the user has seen it.
+    pub fn key_replaced_by(&self, name: Option<String>) {
         self.change(|c| {
             if let Some(s) = &mut c.station {
-                s.new_key_by = Some(name);
+                s.new_key_by = name;
             }
         });
     }
 
-    /// Shows a code that lets one PC join.
-    pub fn add_pc(&self) {
+    /// Shows a code that lets one PC join. Err explains why not.
+    pub fn add_pc(&self) -> Result<(), String> {
+        if self.link.lock().unwrap().full() {
+            return Err(format!("A station can have {MAX_PCS} PCs, and this one has them all. Take one out first."));
+        }
         let test = self.config().test.clone().unwrap_or_default();
         let code = test.code.unwrap_or_else(random_code);
         let lasts = test.code_lasts_s.map_or(pairing::CODE_LASTS_NS, |s| (s * 1e9) as u64);
         let id = self.link.lock().unwrap().id.clone();
         self.pairing.lock().unwrap().host = Some(Host::new(id, code, lasts, now_ns()));
         self.redraw();
+        Ok(())
     }
 
     pub fn stop_adding(&self) {
@@ -722,7 +753,11 @@ impl Board {
                 host.address = Some(from);
             }
             self.pairing.lock().unwrap().host = None;
-            if let Err(e) = self.enter(key, station, members, Goodbye::Leaving) {
+            // The PC that let us in may run a version that knows no limit.
+            let me = self.link.lock().unwrap().id.clone();
+            if members.iter().filter(|m| m.id != me).count() >= MAX_PCS {
+                self.tell(format!("The station {station} has {MAX_PCS} PCs already, and that is the most it can have."));
+            } else if let Err(e) = self.enter(key, station, members, Goodbye::Leaving) {
                 self.tell(format!("{e:#}."));
             }
         }
@@ -756,48 +791,64 @@ impl Board {
         }
     }
 
-    /// The lines this PC offers: every source patched to the other PC. A source whose device is
-    /// missing is still offered, so the far side keeps its cable. Then the labels of those that
-    /// are only on boards not in use.
-    pub fn offered(&self) -> (Vec<Line>, Vec<String>) {
+    /// What this PC offers to each other one: every source with a cord to it. A source whose device
+    /// is missing is still offered, so the far side keeps its cord. Sources that only have one on
+    /// boards not in use are resting.
+    pub fn offered(&self) -> BTreeMap<String, Offer> {
         let sending = self.sending.lock().unwrap().clone();
         let c = self.config();
-        let sent = |b: &SavedBoard| -> Vec<Source> {
-            b.patches.iter().filter(|p| p.to == Dest::Peer).map(|p| p.from.clone()).collect()
-        };
-        let now = sent(&c.boards[c.board]);
-        let resting: BTreeSet<Source> = c.boards.iter().flat_map(sent).filter(|s| !now.contains(s)).collect();
-        let line = |s: &Source| Line {
-            stream: sending.get(&s.label()).copied().unwrap_or(0),
-            title: c.title(s),
-            color: c.color(s),
-            label: s.label(),
-        };
-        (now.iter().map(line).collect(), resting.iter().map(Source::label).collect())
+        let mut out: BTreeMap<String, Offer> = BTreeMap::new();
+        for p in c.patches() {
+            let Dest::Pc(pc) = &p.to else { continue };
+            out.entry(pc.clone()).or_default().lines.push(Line {
+                stream: sending.get(&(pc.clone(), p.from.label())).copied().unwrap_or(0),
+                title: c.title(&p.from),
+                color: c.color(&p.from),
+                label: p.from.label(),
+            });
+        }
+        for p in c.boards.iter().flat_map(|b| &b.patches).filter(|p| !c.patches().contains(p)) {
+            let Dest::Pc(pc) = &p.to else { continue };
+            let resting = &mut out.entry(pc.clone()).or_default().resting;
+            if !resting.contains(&p.from.label()) {
+                resting.push(p.from.label());
+            }
+        }
+        out
     }
 
     pub fn link_view(&self) -> LinkView {
         let now = now_ns();
-        let station = self.config().station.as_ref().map(|s| s.name.clone());
+        let (station, names, corded) = {
+            let c = self.config();
+            let corded: BTreeSet<String> = c.patches().iter().filter_map(Patch::pc).cloned().collect();
+            (c.station.as_ref().map(|s| s.name.clone()), c.pcs.clone(), corded)
+        };
         let (adding, joining) = {
             let p = self.pairing.lock().unwrap();
             (p.host.as_ref().map(|h| (h.code().to_string(), h.state(now))), p.tried.clone())
         };
         let link = self.link.lock().unwrap();
-        let view = |m: SavedMember| MemberView {
-            status: link.status_of(&m.id, now),
-            version: link.version_of(&m.id, now).map(Into::into),
-            id: m.id,
-            name: m.name,
+        let view = |(id, name): (String, String)| PcView {
+            status: link.status_of(&id, now),
+            age: link.age_of(&id),
+            lines: link.lines(&id, now).to_vec(),
+            version: link.version_of(&id, now).map(Into::into),
+            id,
+            name,
         };
+        let mut members: Vec<PcView> = link.members().into_iter().map(|m| view((m.id, m.name))).collect();
+        members.sort_by_key(|m| (m.name.to_lowercase(), m.id.clone()));
+        let absent = corded.into_iter().filter(|id| !members.iter().any(|m| m.id == *id));
+        let absent = absent.map(|id| {
+            let name = names.get(&id).cloned().unwrap_or_else(|| "The other PC".into());
+            view((id, name))
+        });
         LinkView {
             station: station.filter(|_| link.key().is_some()),
-            status: link.status(now),
-            other: link.other().cloned(),
-            other_age: link.other().map_or(Age::Same, |id| link.age_of(id)),
-            members: link.members().into_iter().map(view).collect(),
+            absent: absent.collect(),
+            members,
             found: link.found().cloned().collect(),
-            lines: link.lines(now).to_vec(),
             adding,
             joining,
         }
@@ -815,7 +866,7 @@ fn open_station(link: &mut Link, config: &Config) -> Result<(), String> {
     let key = secret::unprotect(&s.key).ok().and_then(|k| StationKey::from_bytes(&k)).ok_or(
         "The station key in these settings only works for the Windows user and PC it was made on, so pair this PC again.",
     )?;
-    link.enter(key, s.members.clone(), config.peer.as_ref().and_then(|p| p.id.clone()));
+    link.enter(key, s.members.clone());
     Ok(())
 }
 
@@ -885,6 +936,16 @@ mod tests {
         Source::Capture("Mic".into())
     }
 
+    fn to_b() -> Dest {
+        Dest::Pc("b".into())
+    }
+
+    /// What b is offered: the lines and those that rest.
+    fn offered(b: &Board) -> (Vec<Line>, Vec<String>) {
+        let Offer { lines, resting } = b.offered().remove("b").unwrap_or_default();
+        (lines, resting)
+    }
+
     fn radio() -> Dest {
         Dest::Playback("Radio".into())
     }
@@ -906,7 +967,7 @@ mod tests {
         a.start_station(" PI4XYZ ").unwrap();
         // A PC that shows no code does not even answer.
         assert_eq!(a.on_pairing(Kind::PairAsk, &[0; 60], ([10, 0, 0, 9], 1).into(), 0), None);
-        a.add_pc();
+        a.add_pc().unwrap();
         assert!(a.pairing_now());
         let wrong = if shown(&a) == "000000" { "000001" } else { "000000" };
         pair(&b, &a, wrong);
@@ -927,7 +988,7 @@ mod tests {
         assert!(text.contains("PI4XYZ") && !text.contains(&hex));
         let mut link = Link::new("b".into(), "B".into());
         open_station(&mut link, &saved).unwrap();
-        assert_eq!((link.key().map(|k| *k.bytes()), link.other_name()), (a.link.lock().unwrap().key().map(|k| *k.bytes()), Some("A")));
+        assert_eq!((link.key().map(|k| *k.bytes()), link.members()[0].name.as_str()), (a.link.lock().unwrap().key().map(|k| *k.bytes()), "A"));
         let mut spoiled = saved.clone();
         spoiled.station.as_mut().unwrap().key.replace_range(60..62, "xx");
         assert!(open_station(&mut Link::new("b".into(), "B".into()), &spoiled).is_err());
@@ -980,7 +1041,7 @@ mod tests {
         let b = board();
         assert!(b.save_board_as(" default ").is_err() && b.save_board_as(" ").is_err());
         b.save_board_as("FT8").unwrap();
-        b.patch(mic(), Dest::Peer).unwrap();
+        b.patch(mic(), to_b()).unwrap();
         b.delete_board();
         {
             let c = b.config();
@@ -998,26 +1059,89 @@ mod tests {
     #[test]
     fn lines_of_other_boards_rest_and_colours_differ() {
         let b = board();
-        b.patch(mic(), Dest::Peer).unwrap();
-        b.patch(Source::Tone, Dest::Peer).unwrap();
+        b.patch(mic(), to_b()).unwrap();
+        b.patch(Source::Tone, to_b()).unwrap();
         b.device(&mic().key(), |d| d.alias = Some("Radio receive".into()));
-        let (lines, resting) = b.offered();
+        let (lines, resting) = offered(&b);
         assert_eq!((lines[0].label.as_str(), lines[0].title.as_str()), ("Mic", "Radio receive"));
         assert!(lines[0].color.is_some() && lines[0].color != lines[1].color && resting.is_empty());
         b.save_board_as("FT8").unwrap();
         let p = b.config().patches()[0].clone();
         b.pull(&[p], String::new());
-        let (lines, resting) = b.offered();
+        let (lines, resting) = offered(&b);
         assert_eq!((lines.len(), resting), (1, vec!["Mic".to_string()]));
         b.undo();
-        assert_eq!(b.offered().0[0].label, "Mic");
+        assert_eq!(offered(&b).0[0].label, "Mic");
+    }
+
+    #[test]
+    fn one_input_goes_to_several_pcs_and_a_line_is_not_passed_on() {
+        let b = board();
+        b.change(|c| c.pcs.extend([("b".into(), "RADIO-PC".into()), ("c".into(), "LAPTOP".into())]));
+        let to_c = Dest::Pc("c".into());
+        b.patch(mic(), to_b()).unwrap();
+        b.patch(mic(), to_c.clone()).unwrap();
+        b.patch(Source::Tone, to_c.clone()).unwrap();
+        b.sending.lock().unwrap().extend([(("b".into(), "Mic".into()), 5), (("c".into(), "Mic".into()), 6)]);
+        let offers = b.offered();
+        assert_eq!((offers["b"].lines.len(), offers["c"].lines.len()), (1, 2));
+        // Two streams, but the same line in name and colour.
+        assert_eq!((offers["b"].lines[0].stream, offers["c"].lines[0].stream), (5, 6));
+        assert_eq!(offers["b"].lines[0].color, offers["c"].lines[0].color);
+
+        let line = Source::Line("b".into(), "Voice".into());
+        assert_eq!(b.patch(line.clone(), to_c.clone()).unwrap_err(), "This line comes from RADIO-PC. To send it to LAPTOP, plug it in on RADIO-PC.");
+        assert!(b.patch(line.clone(), to_b()).unwrap_err().contains("echo"));
+        assert_eq!(b.config().patches().len(), 3);
+
+        // On another board the line rests for the one PC only.
+        b.save_board_as("FT8").unwrap();
+        b.pull(&[Patch { from: mic(), to: to_c }], String::new());
+        let offers = b.offered();
+        assert!(offers["b"].resting.is_empty());
+        assert_eq!(offers["c"].resting, ["Mic"]);
+
+        // PCs that a cord waits for have a part of the strip, whether they are in the station or not.
+        let view = b.link_view();
+        let absent: Vec<_> = view.pcs().map(|p| (p.name.as_str(), p.status)).collect();
+        assert_eq!(absent, [("RADIO-PC", Status::NotAMember), ("LAPTOP", Status::NotAMember)]);
+    }
+
+    #[test]
+    fn a_pc_that_goes_makes_only_its_own_transmitter_safe() {
+        let b = board();
+        for (pc, out) in [("b", "Radio"), ("c", "Second radio")] {
+            let out = Dest::Playback(out.into());
+            b.set_transmitter(&out, true);
+            b.patch(Source::Line(pc.into(), "Voice".into()), out.clone()).unwrap();
+            b.arm(&out);
+        }
+        b.pc_gone("c");
+        assert_eq!(b.armed(), BTreeSet::from([radio()]));
+        b.pc_gone("d");
+        assert_eq!(b.armed().len(), 1);
+    }
+
+    #[test]
+    fn a_station_takes_six_pcs() {
+        let b = board();
+        b.start_station("PI4XYZ").unwrap();
+        let members = |n: usize| (0..n).map(|i| SavedMember { id: format!("m{i}"), name: format!("M{i}"), address: None }).collect();
+        b.link.lock().unwrap().enter(StationKey::new_random(), members(4));
+        assert!(b.add_pc().is_ok());
+        b.stop_adding();
+        b.link.lock().unwrap().enter(StationKey::new_random(), members(5));
+        assert!(b.add_pc().unwrap_err().contains("6 PCs"));
+        assert!(!b.pairing_now());
+        b.forget("m0");
+        assert!(b.add_pc().is_ok());
     }
 
     #[test]
     fn splitting_and_joining_pull_the_cords_and_can_be_undone() {
         let b = board();
         b.set_source(&mic(), SourceSettings { gain_db: 6.0, ..SourceSettings::default() });
-        b.patch(mic(), Dest::Peer).unwrap();
+        b.patch(mic(), to_b()).unwrap();
         b.save_board_as("FT8").unwrap();
         let halves = [Source::Left("Mic".into()), Source::Right("Mic".into())];
         b.set_split("Mic", true);
@@ -1030,16 +1154,16 @@ mod tests {
 
         b.set_split("Mic", true);
         for h in &halves {
-            b.patch(h.clone(), Dest::Peer).unwrap();
+            b.patch(h.clone(), to_b()).unwrap();
         }
-        let (lines, _) = b.offered();
+        let (lines, _) = offered(&b);
         assert_eq!((lines[0].title.as_str(), lines[1].title.as_str()), ("Mic left", "Mic right"));
         assert_ne!(lines[0].color, lines[1].color);
         b.set_split("Mic", false);
-        assert_eq!(b.offered().0.len(), 0);
+        assert_eq!(offered(&b).0.len(), 0);
         assert!(b.config().device("in:Mic").pinned);
         b.undo();
-        assert_eq!(b.offered().0, lines);
+        assert_eq!(offered(&b).0, lines);
         assert!(b.config().device("in:Mic").split);
     }
 
@@ -1051,8 +1175,8 @@ mod tests {
         let key = StationKey::new_random();
         let mut there = Link::new("a".into(), "A".into());
         let me = SavedMember { id: "me".into(), name: "ME".into(), address: Some(from) };
-        there.enter(key.clone(), vec![me], None);
-        b.link.lock().unwrap().enter(key, vec![], None);
+        there.enter(key.clone(), vec![me]);
+        b.link.lock().unwrap().enter(key, vec![]);
         let greeting = there.tick(0).remove(0).1;
         let answer = b.link.lock().unwrap().on_greeting(Kind::Start, &greeting[wire::HEAD..], from, 0).remove(0);
         let shackpatch::link::Event::Send(_, answer) = answer else { panic!() };
@@ -1063,7 +1187,7 @@ mod tests {
         let tell = |lines| b.link.lock().unwrap().on_message(&session, hello(lines), from, now_ns());
         tell(vec![line.clone()]);
         b.set_transmitter(&radio(), true);
-        let s = Source::Line("Mic".into());
+        let s = Source::Line("a".into(), "Mic".into());
         b.patch(s.clone(), radio()).unwrap();
         {
             let c = b.config();
@@ -1071,7 +1195,10 @@ mod tests {
         }
         b.arm(&radio());
         tell(vec![]);
-        b.lines_pulled(&["Mic".into()]);
+        // The same name from another PC is another line.
+        b.lines_pulled("x", &["Mic".into()]);
+        assert_eq!(b.config().patches().len(), 1);
+        b.lines_pulled("a", &["Mic".into()]);
         assert!(b.config().patches().is_empty() && b.armed().is_empty());
         b.learn_lines();
         assert!(b.config().patches().is_empty());

@@ -1,4 +1,4 @@
-//! The main view: the strip for the line to the other PC, inputs on the left, outputs on the
+//! The main view: the strip for the lines to other PCs, inputs on the left, outputs on the
 //! right, and the cords between them.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -10,11 +10,14 @@ use eframe::egui::{
 };
 use egui_phosphor::regular as icon;
 use shackpatch::link::Status;
+use shackpatch::wire::Age;
 
 use super::details::Open;
-use super::rows::{Mood, Row};
+use super::rows::{Mood, Outgoing, Row};
+use super::station::Card;
 use super::theme::*;
 use super::{Snapshot, Window};
+use crate::app::board::PcView;
 use crate::app::config::{Dest, Patch, Source};
 use crate::app::patching::segments;
 
@@ -27,6 +30,12 @@ const GRAB: f32 = 40.0;
 /// Space around the rows on the strip.
 const INSET: f32 = 12.0;
 const WIDEST: f32 = 1240.0;
+/// Height of a row, the space below it, and the heading of a PC, when there are several PCs.
+const SLIM: f32 = 34.0;
+const SLIM_GAP: f32 = 6.0;
+const PC_HEAD: f32 = 44.0;
+/// Space between the PCs.
+const BETWEEN: f32 = 6.0;
 /// Height of a line of text on the strip.
 const NOTE: f32 = 26.0;
 
@@ -37,9 +46,17 @@ pub enum Held {
     Dest(Dest),
 }
 
-pub fn dest_label(d: &Dest) -> String {
+/// What test scripts call a source or destination. Lines and PCs go by the name of the PC.
+fn source_mark(s: &Snapshot, x: &Source) -> String {
+    match x {
+        Source::Line(pc, l) => format!("{}/{l}", s.pc_name(pc)),
+        _ => x.label(),
+    }
+}
+
+fn dest_mark(s: &Snapshot, d: &Dest) -> String {
     match d {
-        Dest::Peer => "Send".into(),
+        Dest::Pc(pc) => format!("Send {}", s.pc_name(pc)),
         Dest::Playback(n) => n.clone(),
         Dest::Silent => "Silent".into(),
     }
@@ -148,10 +165,16 @@ impl Look<'_> {
         let width = right - left;
         let title_color = if self.present { c.ink } else { c.muted };
         let second_color = if self.warn { c.warn_text } else { c.muted };
+        let slim = self.rect.height() < 40.0;
         let a = fitted(ui, self.title, strong(15.0), title_color, width);
-        let b = fitted(ui, self.subtitle, body(13.0), second_color, width);
+        let rest = if slim { width - a.size().x - 10.0 } else { width };
+        let b = fitted(ui, self.subtitle, body(13.0), second_color, rest);
         let cut = a.elided || b.elided;
-        if self.subtitle.is_empty() {
+        if slim {
+            let end = left + a.size().x + 10.0;
+            p.galley(pos2(end, y - b.size().y / 2.0), b, second_color);
+            p.galley(pos2(left, y - a.size().y / 2.0), a, title_color);
+        } else if self.subtitle.is_empty() {
             p.galley(pos2(left, y - a.size().y / 2.0), a, title_color);
         } else {
             let top = y - (a.size().y + b.size().y) / 2.0;
@@ -259,9 +282,9 @@ struct Places {
     sources: BTreeMap<Source, (Rect, Pos2)>,
     dests: BTreeMap<Dest, (Rect, Pos2)>,
     /// Jacks of the lines being sent.
-    sent: BTreeMap<Source, (Rect, Pos2)>,
-    /// Dropping a source anywhere here sends it.
-    send_area: Option<Rect>,
+    sent: BTreeMap<Patch, (Rect, Pos2)>,
+    /// Dropping a source anywhere here sends it to that PC.
+    send_areas: Vec<(Dest, Rect)>,
     clicked: Option<Held>,
     dropped: bool,
     open: Option<Open>,
@@ -272,8 +295,8 @@ impl Places {
         if let Some((d, (_, j))) = self.dests.iter().find(|(_, (r, _))| r.contains(at)) {
             return Some((d.clone(), *j));
         }
-        let jack = self.dests.get(&Dest::Peer)?.1;
-        self.send_area.filter(|r| r.contains(at)).map(|_| (Dest::Peer, jack))
+        let (pc, _) = self.send_areas.iter().find(|(_, r)| r.contains(at))?;
+        Some((pc.clone(), self.dests.get(pc)?.1))
     }
 
     fn source_at(&self, at: Pos2) -> Option<(Source, Pos2)> {
@@ -359,65 +382,213 @@ impl Window {
         r
     }
 
-    /// The line to the other PC. Returns where it ends.
+    /// The dark strip: the lines to the other PCs. Returns where it ends.
     fn strip(&mut self, ui: &mut Ui, s: &Snapshot, col: &Columns, top: f32, at: &mut Places) -> f32 {
-        let c = &STRIP;
-        let (incoming, outgoing) = (s.incoming(), s.outgoing());
-        let peer = s.peer_name();
+        let mut pcs: Vec<PcView> = s.link.pcs().cloned().collect();
+        if pcs.is_empty() {
+            // Cords can be plugged in already. They go to the first PC that comes.
+            pcs.push(PcView {
+                id: String::new(),
+                name: "the other PC".into(),
+                status: Status::NotAMember,
+                age: Age::Same,
+                lines: vec![],
+                version: None,
+            });
+        }
         let card = s.card(&self.doing);
-        let misfits = if s.link.status == Status::Linked { vec![] } else { s.misfits() };
+        let misfits = if pcs.iter().all(|p| p.status == Status::Linked) { vec![] } else { s.misfits() };
+        let bottom = if let [pc] = &pcs[..] {
+            self.only_pc(ui, s, pc, col, top, &card, &misfits, at)
+        } else {
+            let mut y = top;
+            if card != Card::Nothing || !misfits.is_empty() {
+                let height = 10.0 + card.height() + misfits.len() as f32 * NOTE;
+                let area = Rect::from_min_size(pos2(col.left, y), vec2(col.right - col.left, height));
+                ui.painter().rect_filled(area, 8.0, STRIP.panel);
+                self.pairing(ui, s, area, y + 8.0, &card, &misfits);
+                y += height + BETWEEN;
+            }
+            for pc in &pcs {
+                y = self.pc_part(ui, s, pc, col, y, at) + BETWEEN;
+            }
+            y - BETWEEN
+        };
+        self.mark("strip", Rect::from_min_max(pos2(col.left, top), pos2(col.right, bottom)));
+        bottom
+    }
+
+    /// What there is to do about pairing, and PCs that cannot link. Returns where it ends.
+    fn pairing(&mut self, ui: &mut Ui, s: &Snapshot, area: Rect, top: f32, card: &Card, misfits: &[String]) -> f32 {
+        let mut y = top;
+        let across = |y, height| Rect::from_min_size(pos2(area.min.x + INSET + 22.0, y), vec2(area.width() - 2.0 * INSET - 22.0, height));
+        self.station_card(ui, s, card, across(y, card.height() - 6.0));
+        y += card.height();
+        for text in misfits {
+            let at = across(y, NOTE);
+            let g = fitted(ui, text, body(14.0), STRIP.warn_text, at.width());
+            ui.painter().galley(pos2(at.min.x, at.center().y - g.size().y / 2.0), g, STRIP.warn_text);
+            y += NOTE;
+        }
+        y
+    }
+
+    /// The whole strip when there is one other PC.
+    #[allow(clippy::too_many_arguments)]
+    fn only_pc(&mut self, ui: &mut Ui, s: &Snapshot, pc: &PcView, col: &Columns, top: f32, card: &Card, misfits: &[String], at: &mut Places) -> f32 {
+        let c = &STRIP;
+        let (incoming, outgoing) = (s.incoming(pc), s.outgoing(pc));
         let rows = incoming.len().max(outgoing.len() + 1) as f32;
         let height = 40.0 + card.height() + misfits.len() as f32 * NOTE + rows * (ROW + GAP) + INSET - GAP;
         let area = Rect::from_min_size(pos2(col.left, top), vec2(col.right - col.left, height));
-        self.mark("strip", area);
         ui.painter().rect_filled(area, 8.0, c.panel);
 
         let line = Rect::from_min_size(area.min, vec2(area.width(), 40.0)).shrink2(vec2(INSET + 4.0, 0.0));
-        let (text, mood) = s.line_text();
-        let lamp = if mood == Mood::Good { LAMP } else { AMBER };
-        ui.painter().circle_filled(line.left_center() + vec2(5.0, 1.0), 5.0, lamp);
-        let title = if s.link.other.is_some() { format!("Line to {peer}") } else { "Line to the other PC".into() };
+        let (text, mood) = s.line_text(pc);
+        ui.painter().circle_filled(line.left_center() + vec2(5.0, 1.0), 5.0, if mood == Mood::Good { LAMP } else { AMBER });
         let half = line.width() / 2.0 - 20.0;
-        let g = fitted(ui, &title, strong(15.0), c.ink, half);
+        let g = fitted(ui, &format!("Line to {}", pc.name), strong(15.0), c.ink, half);
         ui.painter().galley(pos2(line.min.x + 18.0, line.center().y + 1.0 - g.size().y / 2.0), g, c.ink);
         let color = if mood == Mood::Good { c.muted } else { c.warn_text };
         let g = fitted(ui, &text, body(14.0), color, half);
         ui.painter().galley(pos2(line.max.x - g.size().x, line.center().y + 1.0 - g.size().y / 2.0), g, color);
 
-        let mut y = area.min.y + 40.0;
-        let across = |y, height| Rect::from_min_size(pos2(area.min.x + INSET + 22.0, y), vec2(area.width() - 2.0 * INSET - 22.0, height));
-        self.station_card(ui, s, &card, across(y, card.height() - 6.0));
-        y += card.height();
-        for text in &misfits {
-            let at = across(y, NOTE);
-            let g = fitted(ui, text, body(14.0), c.warn_text, at.width());
-            ui.painter().galley(pos2(at.min.x, at.center().y - g.size().y / 2.0), g, c.warn_text);
-            y += NOTE;
-        }
-
+        let y = self.pairing(ui, s, area, area.min.y + 40.0, card, misfits);
         let inner = Columns { left: col.left + INSET, right: col.right - INSET, width: col.width - INSET };
-        at.send_area = Some(Rect::from_min_max(pos2(inner.right - inner.width, y), area.max));
-        let mut left = y;
-        for r in &incoming {
-            let name = format!("src:{}", r.what.label());
-            let now = s.levels.get(&r.what).copied().unwrap_or(-120.0);
-            let level = self.level(ui, r.what.key(), if r.present { now } else { -120.0 });
-            self.source_row(ui, inner.source(left), r, Some(level), None, c, &name, at);
-            left += ROW + GAP;
-        }
-        if incoming.is_empty() && s.link.status == Status::Linked {
-            let text = format!("Nothing arrives from {peer} yet.");
+        at.send_areas.push((Dest::Pc(pc.id.clone()), Rect::from_min_max(pos2(inner.right - inner.width, y), area.max)));
+        if incoming.is_empty() && pc.status == Status::Linked {
+            let text = format!("Nothing arrives from {} yet.", pc.name);
             ui.painter().text(pos2(inner.left + 6.0, y + ROW / 2.0), Align2::LEFT_CENTER, text, body(14.0), c.muted);
         }
+        let rect = |r: Rect, i: usize| r.translate(vec2(0.0, i as f32 * (ROW + GAP)));
+        self.arriving(ui, s, &incoming, |i| rect(inner.source(y), i), at);
+        self.leaving(ui, s, &outgoing, |i| rect(inner.dest(y), i), at);
+        let what = Row {
+            what: Dest::Pc(pc.id.clone()),
+            title: if outgoing.is_empty() { format!("Send to {}", pc.name) } else { "Send another".into() },
+            subtitle: if s.link.members.is_empty() { "No other PC yet".into() } else { "Plug in what should go there".into() },
+            icon: icon::PLUS,
+            present: pc.status == Status::Linked,
+            pinned: false,
+            warn: false,
+        };
+        self.dest_row(ui, s, rect(inner.dest(y), outgoing.len()), &what, None, c, at);
+        area.max.y
+    }
 
-        for o in &outgoing {
-            let rect = inner.dest(y);
-            let now = s.levels.get(&o.from).copied().unwrap_or(-120.0);
-            let level = self.level(ui, format!("sent {}", o.from.key()), if o.present { now } else { -120.0 });
+    /// The part of the strip for one of several PCs. Without lines it is only a heading, and with
+    /// lines it can be folded to that. The jack for sending is in the heading, so it is always there.
+    fn pc_part(&mut self, ui: &mut Ui, s: &Snapshot, pc: &PcView, col: &Columns, top: f32, at: &mut Places) -> f32 {
+        let c = &STRIP;
+        let (incoming, outgoing) = (s.incoming(pc), s.outgoing(pc));
+        let rows = incoming.len().max(outgoing.len());
+        let folded = rows > 0 && s.config.folded.contains(&pc.id);
+        let height = if rows == 0 || folded { PC_HEAD } else { PC_HEAD + rows as f32 * (SLIM + SLIM_GAP) + 2.0 };
+        let area = Rect::from_min_size(pos2(col.left, top), vec2(col.right - col.left, height));
+        self.mark(&format!("pc:{}", pc.name), area);
+        ui.painter().rect_filled(area, 8.0, c.panel);
+
+        let slim = |r: Rect| Rect::from_min_size(r.min, vec2(r.width(), SLIM));
+        let inner = Columns { left: col.left + INSET, right: col.right - INSET, width: col.width - INSET };
+        let send = slim(inner.dest(top + (PC_HEAD - SLIM) / 2.0));
+        let head = Rect::from_min_max(area.min, pos2(send.min.x - 8.0, top + PC_HEAD));
+        let mid = head.center().y;
+        let mut x = area.min.x + INSET;
+        if rows > 0 {
+            self.mark(&format!("fold:{}", pc.name), head);
+            let r = ui.interact(head, Id::unique(("fold pc", &pc.id)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+            let arrow = if folded { icon::CARET_RIGHT } else { icon::CARET_DOWN };
+            ui.painter().text(pos2(x, mid), Align2::LEFT_CENTER, arrow, body(14.0), if r.hovered() { c.ink } else { c.muted });
+            // With a cord in hand, a click here is a click beside a jack.
+            if r.clicked() && self.held.take().is_none() {
+                self.board.change(|c| {
+                    if !c.folded.remove(&pc.id) {
+                        c.folded.insert(pc.id.clone());
+                    }
+                });
+            }
+        }
+        x += 22.0;
+        let (mut text, mood) = s.line_text(pc);
+        let (lamp, ink, second) = match mood {
+            Mood::Good => (LAMP, c.ink, c.muted),
+            Mood::Bad => (AMBER, c.ink, c.warn_text),
+            Mood::Idle => (c.off, c.muted, c.muted),
+        };
+        ui.painter().circle_filled(pos2(x + 5.0, mid), 5.0, lamp);
+        x += 18.0;
+        let g = fitted(ui, &pc.name, strong(15.0), ink, 170.0);
+        let name_width = g.size().x;
+        ui.painter().galley(pos2(x, mid - g.size().y / 2.0), g, ink);
+        x += name_width + 14.0;
+        let mut end = head.max.x;
+        if folded {
+            let lines = |n: usize| if n == 1 { "1 line".to_string() } else { format!("{n} lines") };
+            let inside: Vec<String> = [(incoming.len(), "in"), (outgoing.len(), "out")]
+                .iter().filter(|(n, _)| *n > 0).map(|(n, way)| format!("{} {way}", lines(*n))).collect();
+            // There is room for one of the two; a problem matters more.
+            if mood != Mood::Bad {
+                text = inside.join(", ");
+            }
+            // The cords of everything inside come together in one jack on each side.
+            let jack = |at: Pos2| {
+                ui.painter().circle_filled(at, JACK, c.off);
+                ui.painter().circle_filled(at, JACK - 3.0, HOLE);
+            };
+            if !incoming.is_empty() {
+                let from = pos2(inner.left + inner.width - 10.0 - JACK, mid);
+                jack(from);
+                end = from.x - JACK - 8.0;
+                at.sources.extend(incoming.iter().map(|r| (r.what.clone(), (Rect::NOTHING, from))));
+            }
+            let to = pos2(send.min.x + 10.0 + JACK, mid);
+            at.sent.extend(outgoing.iter().map(|o| (o.cord.clone(), (Rect::NOTHING, to))));
+        }
+        let g = fitted(ui, &text, body(14.0), second, end - x);
+        ui.painter().galley(pos2(x, mid - g.size().y / 2.0), g, second);
+
+        let to = Dest::Pc(pc.id.clone());
+        at.send_areas.push((to.clone(), Rect::from_min_max(pos2(send.min.x, area.min.y), area.max)));
+        let what = Row {
+            what: to,
+            title: format!("Send to {}", pc.name),
+            subtitle: String::new(),
+            icon: icon::PLUS,
+            present: pc.status == Status::Linked,
+            pinned: false,
+            warn: false,
+        };
+        self.dest_row(ui, s, send, &what, None, c, at);
+        if !folded {
+            let y = top + PC_HEAD;
+            let rect = |r: Rect, i: usize| slim(r).translate(vec2(0.0, i as f32 * (SLIM + SLIM_GAP)));
+            self.arriving(ui, s, &incoming, |i| rect(inner.source(y), i), at);
+            self.leaving(ui, s, &outgoing, |i| rect(inner.dest(y), i), at);
+        }
+        area.max.y
+    }
+
+    /// The rows of lines from one PC. `place` says where the first, second and so on go.
+    fn arriving(&mut self, ui: &Ui, s: &Snapshot, rows: &[Row<Source>], place: impl Fn(usize) -> Rect, at: &mut Places) {
+        for (i, r) in rows.iter().enumerate() {
+            let name = format!("src:{}", source_mark(s, &r.what));
+            let now = s.levels.get(&r.what).copied().unwrap_or(-120.0);
+            let level = self.level(ui, r.what.key(), if r.present { now } else { -120.0 });
+            self.source_row(ui, place(i), r, Some(level), None, &STRIP, &name, at);
+        }
+    }
+
+    /// The rows of lines to one PC.
+    fn leaving(&mut self, ui: &Ui, s: &Snapshot, rows: &[Outgoing], place: impl Fn(usize) -> Rect, at: &mut Places) {
+        for (i, o) in rows.iter().enumerate() {
+            let (from, to) = (&o.cord.from, &o.cord.to);
+            let rect = place(i);
+            let now = s.levels.get(from).copied().unwrap_or(-120.0);
+            let level = self.level(ui, format!("sent {} {}", to.key(), from.key()), if o.present { now } else { -120.0 });
             let look = Look {
                 rect,
                 jack_right: false,
-                colors: c,
+                colors: &STRIP,
                 title: &o.title,
                 subtitle: &o.subtitle,
                 icon: icon::ARROW_UP_RIGHT,
@@ -428,29 +599,16 @@ impl Window {
                 pin: None,
                 transmit: None,
             };
-            let t = look.show(self, ui, &format!("out:{}", o.from.label()));
-            at.sent.insert(o.from.clone(), (rect, look.jack()));
+            let t = look.show(self, ui, &format!("out:{}/{}", dest_mark(s, to).trim_start_matches("Send "), from.label()));
+            at.sent.insert(o.cord.clone(), (rect, look.jack()));
             at.dropped |= t.dropped;
             // There is a cord in this jack already; show that one.
             if self.held.is_none() && (t.jack || t.body) {
-                let patch = Patch { from: o.from.clone(), to: Dest::Peer };
-                at.open = Some(Open::Cord(patch, look.jack()));
+                at.open = Some(Open::Cord(o.cord.clone(), look.jack()));
             } else if t.jack || t.body {
-                at.clicked = Some(Held::Dest(Dest::Peer));
+                at.clicked = Some(Held::Dest(to.clone()));
             }
-            y += ROW + GAP;
         }
-        let what = Row {
-            what: Dest::Peer,
-            title: if outgoing.is_empty() { format!("Send to {peer}") } else { "Send another".into() },
-            subtitle: if s.link.other.is_none() { "No other PC yet".into() } else { "Plug in what should go there".into() },
-            icon: icon::PLUS,
-            present: s.link.status == Status::Linked,
-            pinned: false,
-            warn: false,
-        };
-        self.dest_row(ui, s, inner.dest(y), &what, None, c, at);
-        area.max.y
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -472,7 +630,7 @@ impl Window {
         let t = look.show(self, ui, name);
         at.sources.insert(r.what.clone(), (rect, look.jack()));
         at.dropped |= t.dropped;
-        let is_line = matches!(r.what, Source::Line(_));
+        let is_line = matches!(r.what, Source::Line(..));
         if t.pin {
             self.board.device(&r.what.key(), |d| d.pinned = !d.pinned);
         } else if t.jack || t.body && (is_line || matches!(self.held, Some(Held::Dest(_)))) {
@@ -486,7 +644,8 @@ impl Window {
 
     #[allow(clippy::too_many_arguments)]
     fn dest_row(&mut self, ui: &Ui, s: &Snapshot, rect: Rect, r: &Row<Dest>, pin: Option<bool>, colors: &'static Palette, at: &mut Places) {
-        let fed = r.what != Dest::Peer && s.fed(&r.what);
+        let is_pc = matches!(r.what, Dest::Pc(_));
+        let fed = !is_pc && s.fed(&r.what);
         let armed = s.armed.contains(&r.what);
         let level = fed.then(|| {
             let into = s.patches.iter().filter(|(p, _)| p.to == r.what).map(|(_, v)| v.out_db);
@@ -506,7 +665,7 @@ impl Window {
             pin,
             transmit: s.config.is_transmitter(&r.what).then_some((armed, fed && r.present)),
         };
-        let t = look.show(self, ui, &format!("dst:{}", dest_label(&r.what)));
+        let t = look.show(self, ui, &format!("dst:{}", dest_mark(s, &r.what)));
         at.dests.insert(r.what.clone(), (rect, look.jack()));
         at.dropped |= t.dropped;
         if t.switch {
@@ -517,7 +676,7 @@ impl Window {
             }
         } else if t.pin {
             self.board.device(&r.what.key(), |d| d.pinned = !d.pinned);
-        } else if t.jack || t.body && (r.what == Dest::Peer || matches!(self.held, Some(Held::Source(_)))) {
+        } else if t.jack || t.body && (is_pc || matches!(self.held, Some(Held::Source(_)))) {
             at.clicked = Some(Held::Dest(r.what.clone()));
         } else if t.body && self.held.is_none() && r.what != Dest::Silent {
             at.open = Some(Open::Output(r.what.clone()));
@@ -706,7 +865,7 @@ impl Window {
         if let Some((a, b)) = pair
             && let Err(why) = self.board.patch(a, b)
         {
-            self.say(why);
+            self.say(&why);
         }
     }
 
@@ -718,7 +877,7 @@ impl Window {
         let mut drawn = vec![];
         for patch in s.config.patches() {
             let Some((_, a)) = at.sources.get(&patch.from).copied() else { continue };
-            let end = if patch.to == Dest::Peer { at.sent.get(&patch.from) } else { at.dests.get(&patch.to) };
+            let end = if matches!(patch.to, Dest::Pc(_)) { at.sent.get(patch) } else { at.dests.get(&patch.to) };
             let Some((_, b)) = end.copied() else { continue };
             let curve = cord(a, b);
             if let Some(p) = pointer {
@@ -745,7 +904,7 @@ impl Window {
             draw_plug(ui, *a, shown);
             draw_plug(ui, *b, shown);
             self.mark(
-                &format!("cable:{}>{}", patch.from.label(), dest_label(&patch.to)),
+                &format!("cable:{}>{}", source_mark(s, &patch.from), dest_mark(s, &patch.to)),
                 Rect::from_center_size(curve.sample(0.2), vec2(4.0, 4.0)),
             );
         }

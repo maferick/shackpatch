@@ -7,7 +7,8 @@ use shackpatch::link::Status;
 use shackpatch::wire::Age;
 
 use super::Snapshot;
-use crate::app::board::{State, Why};
+use super::cables::listed;
+use crate::app::board::{PcView, State, Why};
 use crate::app::config::{Dest, Patch, Source, split_name};
 
 /// One row with a jack.
@@ -29,9 +30,9 @@ pub struct Side<T> {
     pub more: Vec<Row<T>>,
 }
 
-/// An outgoing line: a source with a cord to the other PC.
+/// An outgoing line: a source with a cord to another PC.
 pub struct Outgoing {
-    pub from: Source,
+    pub cord: Patch,
     pub title: String,
     pub subtitle: String,
     pub present: bool,
@@ -217,22 +218,39 @@ impl Snapshot {
         Side { shown, more }
     }
 
-    pub fn incoming(&self) -> Vec<Row<Source>> {
-        let peer = self.peer_name();
-        let mut labels: Vec<String> = self.link.lines.iter().map(|l| l.label.clone()).collect();
+    /// Whether there is more than one other PC, so that things need to say which one they mean.
+    pub fn several(&self) -> bool {
+        self.link.pcs().count() > 1
+    }
+
+    /// What another PC is called.
+    pub fn pc_name(&self, id: &str) -> String {
+        let pc = self.link.pcs().find(|p| p.id == id).map(|p| p.name.clone());
+        pc.or_else(|| self.config.pcs.get(id).cloned()).unwrap_or_else(|| "the other PC".into())
+    }
+
+    /// The lines that arrive from a PC, or would if it were on.
+    pub fn incoming(&self, pc: &PcView) -> Vec<Row<Source>> {
+        let peer = &pc.name;
+        let mut labels: Vec<String> = pc.lines.iter().map(|l| l.label.clone()).collect();
         for p in self.config.patches() {
-            if let Source::Line(l) = &p.from
+            if let Source::Line(id, l) = &p.from
+                && *id == pc.id
                 && !labels.contains(l)
             {
                 labels.push(l.clone());
             }
         }
+        // With a part of the strip for each PC, the rows need not repeat its name.
+        let several = self.several();
         let row = |l: String| {
-            let line = self.link.lines.iter().find(|x| x.label == l);
-            let what = Source::Line(l);
+            let line = pc.lines.iter().find(|x| x.label == l);
+            let what = Source::Line(pc.id.clone(), l);
             let title = line.map_or_else(|| self.config.title(&what), |x| x.name().into());
             let elsewhere = self.patches.iter().any(|(p, v)| p.from == what && v.state == State::Waiting(Why::OtherBoard));
             let subtitle = match line {
+                None if several && elsewhere => "On another board there".into(),
+                _ if several => String::new(),
                 Some(_) => format!("Arrives from {peer}"),
                 None if elsewhere => format!("On another board of {peer}"),
                 None => format!("Waits for {peer}"),
@@ -242,42 +260,53 @@ impl Snapshot {
         labels.into_iter().map(row).collect()
     }
 
-    pub fn outgoing(&self) -> Vec<Outgoing> {
-        let peer = self.peer_name();
-        let sent = self.config.patches().iter().filter(|p| p.to == Dest::Peer);
+    pub fn outgoing(&self, pc: &PcView) -> Vec<Outgoing> {
+        let (peer, several) = (&pc.name, self.several());
+        let sent = self.config.patches().iter().filter(|p| matches!(&p.to, Dest::Pc(id) if *id == pc.id));
         sent.map(|p| {
             let (present, subtitle) = match self.patches.get(p).map(|v| &v.state) {
+                Some(State::Live) if several => (true, String::new()),
                 Some(State::Live) => (true, format!("Goes to {peer}")),
                 Some(State::Waiting(Why::SourceUnplugged)) => (false, "Its input is unplugged".into()),
                 Some(State::Failed(_)) => (false, "Its input does not work".into()),
+                _ if several => (false, String::new()),
                 _ => (false, format!("Waits for {peer}")),
             };
-            Outgoing { from: p.from.clone(), title: self.config.title(&p.from), subtitle, present }
+            Outgoing { cord: p.clone(), title: self.config.title(&p.from), subtitle, present }
         })
         .collect()
     }
 
     pub fn color_of(&self, s: &Source) -> Option<u8> {
-        let line = |l: &String| self.link.lines.iter().find(|x| x.label == *l).and_then(|x| x.color);
+        let line = |pc: &String, l: &String| {
+            let pc = self.link.members.iter().find(|m| m.id == *pc)?;
+            pc.lines.iter().find(|x| x.label == *l)?.color
+        };
         match s {
-            Source::Line(l) => line(l).or_else(|| self.config.color(s)),
+            Source::Line(pc, l) => line(pc, l).or_else(|| self.config.color(s)),
             _ => self.config.color(s),
         }
     }
 
+    /// Lines from two PCs can have the same name, so with several PCs it says which one.
     pub fn short_title(&self, s: &Source) -> String {
-        split_name(&self.config.title(s)).0
+        let title = split_name(&self.config.title(s)).0;
+        match s {
+            Source::Line(pc, _) if self.several() => format!("{title} from {}", self.pc_name(pc)),
+            _ => title,
+        }
     }
 
     pub fn dest_name(&self, d: &Dest) -> String {
         match d {
-            Dest::Peer => self.peer_name(),
+            Dest::Pc(id) => self.pc_name(id),
             _ => split_name(&self.config.dest_title(d)).0,
         }
     }
 
     pub fn health(&self, p: &Patch) -> Health {
         let Some(v) = self.patches.get(p) else { return Health::idle("starting", "Starting") };
+        let pc = || p.pc().map_or(String::new(), |id| self.pc_name(id));
         let held = self.config.is_transmitter(&p.to) && !self.armed.contains(&p.to);
         match &v.state {
             State::Live if held => Health::idle("safe", "Held back: the transmitter is safe. Arm it to let sound through."),
@@ -285,9 +314,9 @@ impl Snapshot {
             State::Live => Health { short: "", text: "Working".into(), mood: Mood::Good },
             State::Failed(e) => Health { short: "problem", text: format!("Not working: {e}"), mood: Mood::Bad },
             State::Waiting(w) => match w {
-                Why::OtherPc => Health::idle("waiting", &format!("Waiting for {}", self.peer_name())),
+                Why::OtherPc => Health::idle("waiting", &format!("Waiting for {}", pc())),
                 Why::OtherBoard => {
-                    Health::idle("waiting", &format!("{0} uses another board now. This cord works again when {0} switches back.", self.peer_name()))
+                    Health::idle("waiting", &format!("{0} uses another board now. This cord works again when {0} switches back.", pc()))
                 }
                 Why::SourceUnplugged => Health::idle("unplugged", &format!("{} is unplugged", self.short_title(&p.from))),
                 Why::DestUnplugged => Health::idle("unplugged", &format!("{} is unplugged", self.dest_name(&p.to))),
@@ -312,7 +341,9 @@ impl Snapshot {
             mood = Mood::Bad;
         }
         if is("waiting") > 0 {
-            text += &format!(" {} waiting for {}.", is("waiting"), self.peer_name());
+            let waits = patches.iter().zip(&health).filter(|(_, h)| h.short == "waiting");
+            let pcs: BTreeSet<String> = waits.filter_map(|(p, _)| Some(self.pc_name(p.pc()?))).collect();
+            text += &format!(" {} waiting for {}.", is("waiting"), listed(&pcs.into_iter().collect::<Vec<_>>()));
         }
         if is("unplugged") > 0 {
             text += &format!(" {} waiting for a device.", is("unplugged"));
@@ -329,26 +360,31 @@ impl Snapshot {
         (text, mood)
     }
 
-    /// The sentence on the strip.
-    pub fn line_text(&self) -> (String, Mood) {
-        let peer = self.peer_name();
-        let network = |p: &&Patch| p.to == Dest::Peer || matches!(p.from, Source::Line(_));
-        match self.link.status {
-            Status::Linked if self.config.patches().iter().filter(network).any(|p| self.patches.get(p).is_some_and(|v| v.trouble)) => {
+    /// The sentence on the strip about one PC.
+    pub fn line_text(&self, pc: &PcView) -> (String, Mood) {
+        let peer = &pc.name;
+        let here = |p: &&Patch| p.pc() == Some(&pc.id);
+        // Of several PCs it is normal that some are off.
+        let off = if self.several() { Mood::Idle } else { Mood::Bad };
+        match pc.status {
+            Status::Linked if self.config.patches().iter().filter(here).any(|p| self.patches.get(p).is_some_and(|v| v.trouble)) => {
                 ("Linked, but some of the sound is getting lost".into(), Mood::Bad)
             }
             Status::Linked => ("Linked, network steady".into(), Mood::Good),
-            Status::NoPeer if self.link.station.is_none() => ("Not paired yet".into(), Mood::Bad),
-            Status::NoPeer => ("No other PC in this station yet".into(), Mood::Bad),
-            Status::Looking | Status::OtherKey if self.link.other_age == Age::Newer => {
+            Status::NotAMember if self.link.station.is_none() => ("Not paired yet".into(), off),
+            Status::NotAMember if self.link.members.is_empty() => ("No other PC in this station yet".into(), off),
+            Status::NotAMember => (format!("{peer} is not in this station"), off),
+            Status::Looking | Status::OtherKey if pc.age == Age::Newer => {
                 (format!("{peer} runs a newer ShackPatch than this PC"), Mood::Bad)
             }
-            Status::Looking | Status::OtherKey if self.link.other_age == Age::Older => {
+            Status::Looking | Status::OtherKey if pc.age == Age::Older => {
                 (format!("{peer} runs an older ShackPatch than this PC"), Mood::Bad)
             }
-            Status::Looking => (format!("Looking for {peer}…"), Mood::Bad),
+            Status::Looking => (format!("Looking for {peer}…"), off),
             Status::OtherKey => (format!("{peer} is on, but not in this station"), Mood::Bad),
-            Status::ShowsAnother => (format!("{peer} is linked, but has another PC on its board"), Mood::Bad),
+            Status::ShowsAnother => {
+                (format!("Update {peer}: {} links to one PC at a time", pc.version.as_deref().unwrap_or("0.2.0")), Mood::Bad)
+            }
             Status::CannotHearUs => (format!("{peer} cannot hear this PC. Check the firewall there"), Mood::Bad),
         }
     }

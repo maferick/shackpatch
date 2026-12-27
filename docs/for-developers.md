@@ -13,6 +13,14 @@ and the layout of the messages.
 Each input device is opened once, however many cords and lamps use it. The left and right halves of
 a split input therefore stay in step at the source.
 
+Every member has a session with every other member and sends to it directly. An input with cords to
+three PCs makes three streams, each with its own thread and session, so a PC that disappears takes
+nothing away from the others. Cords are kept with the id of the PC, not its name. A line that arrives is
+never sent on.
+
+Version 0.2 shows one other PC at a time and says in its messages whether that is you (`shows`). From 0.3
+on it is always true, and the rest of the format is the same, so both can be in one station.
+
 Two sound cards never run at exactly the same speed. The receiver averages its buffer level over
 several seconds and corrects the playback speed by a few millionths. That correction changes by at
 most 5 ppm per second and never exceeds 300 ppm. If the buffer is far off, it skips or refills once
@@ -21,8 +29,8 @@ instead.
     src/core/   the engine; touches no sound card, socket or clock, so it can be tested in
                 simulated time: packet, packetizer, seq, arrival, jitter, drift, resample, engine,
                 wire (what a datagram is), secure (sessions between members), pairing (joining
-                with a code), control (messages between members), link (the members, and which
-                one is on the board), release (what counts as a newer version)
+                with a code), control (messages between members), link (the members and what
+                each offers), release (what counts as a newer version)
     src/app/    board (what is wanted), patching (makes it run), taps (one stream per input),
                 transmit (the safe and armed gate), cables (which devices are one
                 virtual cable, and who uses it), stalls (how late the audio threads run),
@@ -129,7 +137,7 @@ update, the test goes on with the script `<name>.after.txt`.
 `cargo test real_github -- --ignored` asks the real GitHub, to see that it still answers as expected.
 
 `cargo run --example outsider` plays an attacker without the station key against running copies on this
-PC. The top of `tools/outsider.rs` lists what it can do. `report` prints how many datagrams a copy
+PC, or a member that sends far too much. The top of `tools/outsider.rs` lists what it can do. `report` prints how many datagrams a copy
 refused.
 
 ## Licences of what is built in

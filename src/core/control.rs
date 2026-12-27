@@ -15,7 +15,7 @@ pub const SOUND: u8 = 2;
 
 const MAX_LINES: usize = 64;
 
-/// One audio line offered to the other PC.
+/// One audio line offered to another PC.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Line {
     /// Tells the sender's lines apart; stays the same across restarts and renaming.
@@ -56,7 +56,8 @@ pub enum Message {
         name: String,
         /// The sender hears the receiver.
         hears: bool,
-        /// The sender has the receiver on its board. If not, there are no lines.
+        /// The sender shows the receiver on its board. Only version 0.2 can have false here, because
+        /// it shows one PC at a time; then there are no lines.
         shows: bool,
         lines: Vec<Line>,
         /// Labels of lines that are only on hold, because the sender switched to another board.

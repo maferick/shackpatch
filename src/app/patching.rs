@@ -3,7 +3,8 @@
 //! All cords from one input device share its one capture stream, see `taps`. Every cord into an
 //! output opens its own playback stream, and Windows mixes them.
 //!
-//! * device -> other PC: capture, a pump thread, packets on the network
+//! * device -> another PC: capture, a pump thread, packets on the network. A source with cords to
+//!   several PCs has a pump and a stream for each, so that they do not depend on each other
 //! * line -> device: packets from the network, the jitter buffer, playback
 //! * device -> device: capture, a pump thread, packets handed straight to the jitter buffer.
 //!   Using the same path gives local cables the same correction for unequal sound card clocks.
@@ -100,8 +101,8 @@ struct Running {
     stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
     playback: Option<(cpal::Stream, Arc<Health>)>,
-    /// Set for cables that send: the label they are offered under.
-    offered_as: Option<String>,
+    /// Set for cables that send: the PC, and the label they are offered under.
+    offered_as: Option<(String, String)>,
     since: Instant,
     losses: u64,
     /// Dry, late and realigned while the buffer first filled up. That is normal, so not shown.
@@ -118,7 +119,8 @@ enum From {
 }
 
 enum Out {
-    Network(Arc<Board>),
+    /// To the PC with this id.
+    Network(Arc<Board>, String),
     Local(Intake),
 }
 
@@ -145,8 +147,8 @@ fn pump(mut from: From, mut out: Out, stream: u32, knobs: Arc<Knobs>, flow: Arc<
             packetizer.push(s, |p| {
                 flow.peak.note(p.peak());
                 match &mut out {
-                    Out::Network(b) => {
-                        let count = if b.net.send_audio(p) { &flow.sent } else { &flow.unsent };
+                    Out::Network(b, pc) => {
+                        let count = if b.net.send_audio(pc, p) { &flow.sent } else { &flow.unsent };
                         count.fetch_add(1, Relaxed);
                     }
                     Out::Local(intake) => {
@@ -165,10 +167,10 @@ fn pump(mut from: From, mut out: Out, stream: u32, knobs: Arc<Knobs>, flow: Arc<
         sleep(Duration::from_millis(1));
         stalls.beat(1_000_000);
     }
-    if let Out::Network(b) = out {
+    if let Out::Network(b, pc) = out {
         // Tells the far side that this silence is intended. Repeated because UDP may lose one.
         for _ in 0..3 {
-            b.net.send_audio(packetizer.end());
+            b.net.send_audio(&pc, packetizer.end());
             sleep(Duration::from_millis(2));
         }
     }
@@ -214,7 +216,7 @@ impl Running {
         };
         let test = config.test.clone().unwrap_or_default();
         let intake = match &patch.to {
-            Dest::Peer => None,
+            Dest::Pc(_) => None,
             Dest::Playback(name) if !test.pretending() => {
                 let endpoint = find_exact(Kind::Playback, name)?;
                 let (intake, render) = play(endpoint.rate());
@@ -234,21 +236,21 @@ impl Running {
             }
         };
 
-        let (from, out) = match (from, intake) {
-            (Some(from), Some(intake)) => (from, Out::Local(intake)),
-            (Some(from), None) => (from, Out::Network(board.clone())),
-            (None, Some(intake)) => {
+        let (from, out) = match (from, intake, &patch.to) {
+            (Some(from), Some(intake), _) => (from, Out::Local(intake)),
+            (Some(from), None, Dest::Pc(pc)) => (from, Out::Network(board.clone(), pc.clone())),
+            (None, Some(intake), _) => {
                 let feed = Feed { patch: patch.clone(), intake, flow };
                 board.net.add_feed(feed);
                 return Ok(run);
             }
-            (None, None) => unreachable!("a line is never sent back"),
+            _ => anyhow::bail!("A line from another PC cannot be passed on. Plug it in there"),
         };
         let stream = random() as u32 | 1;
-        if matches!(out, Out::Network(_)) {
-            let label = patch.from.label();
-            board.sending.lock().unwrap().insert(label.clone(), stream);
-            run.offered_as = Some(label);
+        if let Out::Network(_, pc) = &out {
+            let line = (pc.clone(), patch.from.label());
+            board.sending.lock().unwrap().insert(line.clone(), stream);
+            run.offered_as = Some(line);
         }
         let stop = run.stop.clone();
         run.threads.push(spawn(move || pump(from, out, stream, knobs, flow, stop)));
@@ -258,8 +260,8 @@ impl Running {
     fn stop(mut self, board: &Board, patch: &Patch) {
         self.stop.store(true, Relaxed);
         board.net.remove_feed(patch);
-        if let Some(label) = &self.offered_as {
-            board.sending.lock().unwrap().remove(label);
+        if let Some(line) = &self.offered_as {
+            board.sending.lock().unwrap().remove(line);
         }
         for t in self.threads.drain(..) {
             let _ = t.join();
@@ -292,18 +294,19 @@ impl Running {
         }
         let [under, late, resyncs] = [under - self.settling[0], late - self.settling[1], resyncs - self.settling[2]];
 
+        let (comes_in, goes_out) = (matches!(patch.from, Source::Line(..)), matches!(patch.to, Dest::Pc(_)));
         if self.detail_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
             self.detail_at = Some(now);
             let mut n = vec![];
-            if matches!(patch.from, Source::Line(_)) {
+            if comes_in {
                 n.push(("Packets received", received.to_string()));
                 n.push(("Lost on the way", lost.to_string()));
                 n.push(("Too late to play", late.to_string()));
-            } else if patch.to == Dest::Peer {
+            } else if goes_out {
                 n.push(("Packets sent", flow.sent.load(Relaxed).to_string()));
                 n.push(("Could not be sent", flow.unsent.load(Relaxed).to_string()));
             }
-            if patch.to != Dest::Peer {
+            if !goes_out {
                 let fill = p.fill.take().map_or("empty".into(), |(_, avg, _)| {
                     format!("{:.0} ms", avg * 1000.0 / WIRE_RATE as f64)
                 });
@@ -313,7 +316,7 @@ impl Running {
                 let ppm = p.milli_ppm.load(Relaxed) / 1000;
                 n.push(("Speed correction", format!("{ppm:+} ppm")));
             }
-            if !matches!(patch.from, Source::Line(_)) {
+            if !comes_in {
                 n.push(("Glitches at the input", flow.capture_loss.load(Relaxed).to_string()));
             }
             self.numbers = n;
@@ -333,7 +336,7 @@ fn is_there(s: &Source, captures: &[String], playbacks: &[String]) -> bool {
     match s {
         Source::Capture(n) | Source::Left(n) | Source::Right(n) => captures.contains(n),
         Source::Loopback(n) => playbacks.contains(n),
-        Source::Tone | Source::Line(_) => true,
+        Source::Tone | Source::Line(..) => true,
     }
 }
 
@@ -344,7 +347,7 @@ fn blocked(patch: &Patch, board: &Board, captures: &[String], playbacks: &[Strin
     }
     match &patch.to {
         Dest::Playback(n) if !playbacks.contains(n) => Some(Why::DestUnplugged),
-        Dest::Peer if board.link.lock().unwrap().status(now_ns()) != Status::Linked => Some(Why::OtherPc),
+        Dest::Pc(id) if board.link.lock().unwrap().status_of(id, now_ns()) != Status::Linked => Some(Why::OtherPc),
         _ => None,
     }
 }
@@ -370,8 +373,8 @@ fn visible(board: &Board) -> u64 {
     let mut h = DefaultHasher::new();
     let link = board.link_view();
     let found: Vec<_> = link.found.iter().map(|f| (&f.name, f.adding, f.age)).collect();
-    let members: Vec<_> = link.members.iter().map(|m| (&m.name, m.status)).collect();
-    format!("{:?} {:?} {found:?} {members:?}", link.status, link.lines).hash(&mut h);
+    let pcs: Vec<_> = link.pcs().map(|m| (&m.name, m.status, m.age, &m.lines)).collect();
+    format!("{found:?} {pcs:?}").hash(&mut h);
     (!board.notices.lock().unwrap().is_empty()).hash(&mut h);
     let seen = board.seen.lock().unwrap();
     for (s, db) in &seen.levels {
@@ -456,7 +459,7 @@ pub fn run(board: &Arc<Board>) {
             let view = if let Some(r) = running.get_mut(patch) {
                 r.knobs.set(config.settings_for(&patch.from));
                 let idle = match &patch.from {
-                    Source::Line(l) => board.line_idle(l),
+                    Source::Line(pc, l) => board.line_idle(pc, l),
                     _ => None,
                 };
                 r.view(patch, idle, &mut drops)
@@ -500,8 +503,8 @@ pub fn run(board: &Arc<Board>) {
                 levels.insert(s, if raw <= -120.0 { raw } else { raw + set.gain_db });
             }
         }
-        for (label, peak) in board.net.line_peaks.lock().unwrap().iter() {
-            levels.insert(Source::Line(label.clone()), peak.take_db());
+        for ((pc, label), peak) in board.net.line_peaks.lock().unwrap().iter() {
+            levels.insert(Source::Line(pc.clone(), label.clone()), peak.take_db());
         }
         for (_, v) in views.iter().filter(|(p, _)| p.from == Source::Tone) {
             levels.insert(Source::Tone, v.level_db);

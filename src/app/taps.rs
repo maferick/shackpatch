@@ -39,7 +39,7 @@ impl Key {
         match s {
             Source::Capture(n) | Source::Left(n) | Source::Right(n) => Some(Key { name: n.clone(), loopback: false }),
             Source::Loopback(n) => Some(Key { name: n.clone(), loopback: true }),
-            Source::Line(_) | Source::Tone => None,
+            Source::Line(..) | Source::Tone => None,
         }
     }
 }

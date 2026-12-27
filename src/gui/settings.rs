@@ -2,7 +2,7 @@
 
 use std::net::ToSocketAddrs;
 
-use eframe::egui::{self, RichText, TextEdit, Ui};
+use eframe::egui::{self, Id, RichText, TextEdit, Ui};
 
 use super::theme::*;
 use super::{Snapshot, Window};
@@ -64,7 +64,7 @@ impl Window {
         });
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             title(ui, "This PC");
-            let r = ui.add(TextEdit::singleline(&mut self.draft.name).char_limit(40).desired_width(f32::INFINITY));
+            let r = ui.add(TextEdit::singleline(&mut self.draft.name).id(Id::unique("name")).char_limit(40).desired_width(f32::INFINITY));
             self.mark("name", r.rect);
             if finished(ui, &r) {
                 let name = self.draft.name.clone();
@@ -73,7 +73,7 @@ impl Window {
                     self.draft.name = computer_name();
                 }
             }
-            note(ui, "The other PC sees this name.");
+            note(ui, "The other PCs see this name.");
 
             title(ui, "Look");
             let mut look = s.config.look;
@@ -127,10 +127,10 @@ impl Window {
     fn firewall(&mut self, ui: &mut Ui, s: &Snapshot) {
         match s.firewall {
             Some(Verdict::Allowed) => {
-                ui.colored_label(pal(ui.ctx()).good_text, "The other PC is allowed to reach ShackPatch.");
+                ui.colored_label(pal(ui.ctx()).good_text, "Other PCs are allowed to reach ShackPatch.");
             }
             Some(_) => {
-                ui.colored_label(pal(ui.ctx()).warn_text, "Windows is keeping the other PC out.");
+                ui.colored_label(pal(ui.ctx()).warn_text, "Windows is keeping other PCs out.");
                 self.allow_button(ui);
             }
             None => note(ui, "Not checked."),
@@ -167,8 +167,8 @@ impl Window {
         note(ui, "Higher survives a worse network. Lower gives less delay.");
 
         ui.add_space(6.0);
-        ui.label("Network port (the same number is best on both PCs)");
-        let r = ui.add(TextEdit::singleline(&mut self.draft.port).desired_width(80.0));
+        ui.label("Network port (the same number is best on all PCs)");
+        let r = ui.add(TextEdit::singleline(&mut self.draft.port).id(Id::unique("port")).desired_width(80.0));
         self.mark("port", r.rect);
         if finished(ui, &r) {
             match self.draft.port.trim().parse::<u16>() {
@@ -183,7 +183,7 @@ impl Window {
         ui.add_space(6.0);
         ui.label("Address of another PC, if it is not found by itself");
         ui.horizontal(|ui| {
-            let edit = TextEdit::singleline(&mut self.draft.address).hint_text("192.168.1.20").desired_width(170.0);
+            let edit = TextEdit::singleline(&mut self.draft.address).id(Id::unique("address")).hint_text("192.168.1.20").desired_width(170.0);
             let r = ui.add(edit);
             self.mark("address", r.rect);
             let entered = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));

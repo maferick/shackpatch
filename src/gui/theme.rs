@@ -59,7 +59,7 @@ static DARK: Palette = Palette {
     notice_edge: hex(0x5E4F2E),
 };
 
-/// The strip for the line to the other PC is dark in both looks.
+/// The strip for the lines to other PCs is dark in both looks.
 pub static STRIP: Palette = Palette {
     panel: hex(0x27343B),
     ink: hex(0xF1F3EF),
@@ -82,7 +82,7 @@ pub const AMBER: Color32 = hex(0xE39A1B);
 /// Only for transmit.
 pub const RED: Color32 = hex(0xC8372D);
 
-/// Both PCs number colours by this list, so it can grow but not change order.
+/// All PCs number colours by this list, so it can grow but not change order.
 const CORDS: [Color32; COLORS as usize] = [
     hex(0x2F6DB5), // blue
     hex(0xC99700), // yellow

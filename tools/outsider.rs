@@ -10,6 +10,8 @@
 //! outsider forge <tape> <a>         invented messages of every kind, with ids and session numbers
 //!                                   taken from the recording
 //! outsider guess <a> <code>...      try these codes one after the other
+//! outsider flood <a> <code> <seconds> <per second>    join with the right code, and then send that
+//!                                   many messages and packets, as a member gone wild would
 //! ```
 //!
 //! Only addresses on this PC are accepted.
@@ -22,9 +24,9 @@ use std::time::{Duration, Instant};
 use shackpatch::control::{Line, Message, SOUND};
 use shackpatch::link::{Event, Link, seal};
 use shackpatch::packetizer::Packetizer;
-use shackpatch::pairing::{Join, SavedMember};
+use shackpatch::pairing::{Join, Refusal, SavedMember, Welcome};
 use shackpatch::packet::MAX_PACKET;
-use shackpatch::secure::StationKey;
+use shackpatch::secure::{OVERHEAD, StationKey};
 use shackpatch::wire::{self, Age, Beacon, Datagram, HEAD, Kind};
 
 type Tape = Vec<(bool, Vec<u8>)>;
@@ -100,8 +102,8 @@ fn relay(port: u16, a: SocketAddr, path: &str, seconds: u64, spoil: bool) {
         if from_b.is_none() && from_a.is_none() {
             std::thread::sleep(Duration::from_millis(1));
         }
-        // a looks for other PCs on this port too, and is not b.
-        if let Some((d, from)) = from_b.filter(|(_, from)| *from != a) {
+        // Other PCs look for each other on this port too. b is the one that came first.
+        if let Some((d, from)) = from_b.filter(|(_, from)| *from != a && b.is_none_or(|b| b == *from)) {
             b = Some(from);
             pass(true, d, &back, a);
         }
@@ -196,12 +198,12 @@ fn forge(tape: Tape, a: SocketAddr) {
 
     // A complete member of another station that calls itself what the real one is called.
     let mut link = Link::new(them.id.clone(), them.name.clone());
-    link.enter(StationKey::new_random(), vec![SavedMember { id: victim.id.clone(), name: String::new(), address: Some(a) }], None);
+    link.enter(StationKey::new_random(), vec![SavedMember { id: victim.id.clone(), name: String::new(), address: Some(a) }]);
     let greetings = (0..20).flat_map(|i| link.tick(i * 10_000_000_000)).map(|g| g.1).collect();
     said("session starts with another key", greetings);
     // And one that made a session with itself under its own key, and sends through that.
     let mut twin = Link::new(victim.id.clone(), String::new());
-    twin.enter(link.key().unwrap().clone(), vec![], None);
+    twin.enter(link.key().unwrap().clone(), vec![]);
     let start = link.tick(1_000_000_000_000).remove(0).1;
     if let Some(Event::Send(_, answer)) = twin.on_greeting(Kind::Start, &start[HEAD..], a, 0).pop() {
         link.on_greeting(Kind::Answer, &answer[HEAD..], a, 0);
@@ -220,34 +222,79 @@ fn forge(tape: Tape, a: SocketAddr) {
     }).collect());
 }
 
-fn guess(a: SocketAddr, codes: &[String]) {
-    let s = socket(0);
+/// The id of the copy at this address.
+fn id_of(s: &UdpSocket, a: SocketAddr) -> String {
     s.send_to(&Beacon { id: "outsider".into(), name: "OUTSIDER".into(), reply: false, adding: false }.encode(), a).unwrap();
     std::thread::sleep(Duration::from_millis(200));
-    let id = std::iter::from_fn(|| receive(&s)).find_map(|(d, _)| match wire::read(&d) {
+    let id = std::iter::from_fn(|| receive(s)).find_map(|(d, _)| match wire::read(&d) {
         Datagram::Beacon(b, Age::Same) => Some(b.id),
         _ => None,
     });
-    let id = id.expect("an answer to our beacon");
+    id.expect("an answer to our beacon")
+}
+
+fn join(s: &UdpSocket, a: SocketAddr, id: &str, code: &str) -> Result<Welcome, Refusal> {
     let start = Instant::now();
     let now = || start.elapsed().as_nanos() as u64;
-    for code in codes {
-        let mut j = Join::new(code, "outsider", "OUTSIDER", &id, a, now());
-        let result = loop {
-            match j.tick(now()) {
-                Ok(Some(d)) => drop(s.send_to(&d, a)),
-                Ok(None) => {}
-                Err(e) => break format!("{e:?}"),
-            }
-            if let Some((d, _)) = receive(&s)
-                && let Datagram::Message(k, body) = wire::read(&d)
-                && let Some(r) = j.on_message(k, body)
-            {
-                break r.map_or_else(|e| format!("{e:?}"), |w| format!("GOT THE KEY of {}", w.station));
-            }
-        };
-        println!("code {code}: {result}");
+    let mut j = Join::new(code, "outsider", "OUTSIDER", id, a, now());
+    loop {
+        if let Some(d) = j.tick(now())? {
+            let _ = s.send_to(&d, a);
+        }
+        if let Some((d, _)) = receive(s)
+            && let Datagram::Message(k, body) = wire::read(&d)
+            && let Some(r) = j.on_message(k, body)
+        {
+            return r;
+        }
     }
+}
+
+fn guess(a: SocketAddr, codes: &[String]) {
+    let s = socket(0);
+    let id = id_of(&s, a);
+    for code in codes {
+        let result = join(&s, a, &id, code);
+        println!("code {code}: {}", result.map_or_else(|e| format!("{e:?}"), |w| format!("GOT THE KEY of {}", w.station)));
+    }
+}
+
+fn flood(a: SocketAddr, code: &str, seconds: u64, per_second: u64) {
+    let s = socket(0);
+    let id = id_of(&s, a);
+    let key = join(&s, a, &id, code).map_err(|e| format!("{e:?}")).expect("the right code").key;
+    let mut link = Link::new("outsider".into(), "GONE WILD".into());
+    link.enter(key, vec![SavedMember { id: id.clone(), name: String::new(), address: Some(a) }]);
+    for (to, d) in link.tick(0) {
+        s.send_to(&d, to).unwrap();
+    }
+    while link.sessions().is_empty() {
+        let (d, from) = receive(&s).expect("an answer");
+        if let Datagram::Message(Kind::Answer, body) = wire::read(&d) {
+            link.on_greeting(Kind::Answer, body, from, 0);
+        }
+    }
+    let session = link.sessions()[0].clone();
+    let lines = vec![Line { label: "Noise".into(), stream: 7, ..Line::default() }];
+    let hello = Message::Hello { name: "GONE WILD".into(), hears: true, shows: true, lines, resting: vec![], version: "0.3.0".into() };
+    let sound = [&[SOUND], &loud(7)[..]].concat();
+    let (start, mut n) = (Instant::now(), 0);
+    while start.elapsed().as_secs() < seconds {
+        let due = start.elapsed().as_micros() as u64 * per_second / 1_000_000;
+        while n < due {
+            let d = if n % 2 == 0 {
+                seal(&session, &hello).unwrap()
+            } else {
+                let mut out = vec![0; sound.len() + OVERHEAD];
+                session.seal(&sound, &mut out).unwrap();
+                out
+            };
+            let _ = s.send_to(&d, a);
+            n += 1;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    println!("sent {n} in {seconds} s");
 }
 
 fn main() {
@@ -260,6 +307,7 @@ fn main() {
         ["replay", tape, a, b] => replay(load(tape), here(a), here(b)),
         ["forge", tape, a] => forge(load(tape), here(a)),
         ["guess", a, ..] => guess(here(a), &args[2..]),
+        ["flood", a, code, seconds, rate] => flood(here(a), code, seconds.parse().unwrap(), rate.parse().unwrap()),
         _ => eprintln!("see the top of tools/outsider.rs for how to use this"),
     }
 }

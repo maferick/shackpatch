@@ -68,7 +68,7 @@ inside the protected part, so members can imitate each other. There is no key pe
 
 ### Sessions
 
-Each pair of members has its own session, `Noise_NNpsk0_25519_ChaChaPoly_SHA256`, with the station
+Each pair of members has its own session and talks directly; nothing goes through a third PC. It is `Noise_NNpsk0_25519_ChaChaPoly_SHA256`, with the station
 key as pre-shared key and `ShackPatch 2 session` as prologue.
 
 | Kind | Clear | Protected |
@@ -118,7 +118,7 @@ An address is only believed when a message with a valid tag came from it.
 | 6, answer | member | SPAKE2 message |
 | 7, prove | new PC | first Noise message, with the PC's name |
 | 8, welcome | member | second Noise message, with the station key, station name and members |
-| 9, no | member | one byte: wrong, dead or over. Not protected |
+| 9, no | member | one byte: wrong, dead, over or full. Not protected |
 
 - SPAKE2 is the `spake2` library's Ed25519 group, with the six digits as password and both ids as
   identities. It gives each side one guess per exchange and nothing to test guesses with offline.
@@ -169,7 +169,9 @@ Messages of version 0.1 (`SHKC`) are read for the name, to say that an older ver
 - A repeated or forged message can make the strip say something wrong about a PC that is not linked,
   such as "is on, but not in this station". It cannot make it say linked.
 - Strangers can use up a little of the processor. Their messages wait in a short queue apart from
-  the sound, and what does not fit is dropped.
+  the sound, and what does not fit is dropped. Each member has such a limit too, so that one that goes
+  wrong does not crowd out the others.
+- The limit of six PCs is not a protection. It keeps the station to a size that has been thought about.
 
 ### Trying it
 

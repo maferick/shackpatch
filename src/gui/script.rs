@@ -15,6 +15,7 @@
 //! shot C:\pictures\one.png
 //! size 1040 860             window size
 //! scroll -400              turn the wheel where the pointer is; less than 0 goes down
+//! minimize                 as with the button in the title bar; restore brings it back
 //! close
 //! ```
 //!
@@ -42,6 +43,7 @@ enum Step {
     Size(f32, f32),
     Scroll(f32),
     Report(String),
+    Minimize(bool),
     Close,
 }
 
@@ -120,6 +122,8 @@ impl Script {
                     s.steps.push_back(Step::Wait(Duration::from_millis(500)));
                 }
                 "report" => s.steps.push_back(Step::Report(rest.into())),
+                "minimize" => s.steps.push_back(Step::Minimize(true)),
+                "restore" => s.steps.push_back(Step::Minimize(false)),
                 "close" => s.steps.push_back(Step::Close),
                 _ => bail!("unknown script step: {line}"),
             }
@@ -222,6 +226,7 @@ impl Script {
                 modifiers: Modifiers::NONE,
             }),
             Some(Step::Report(title)) => self.report = Some(title),
+            Some(Step::Minimize(down)) => ctx.send_viewport_cmd(ViewportCommand::Minimized(down)),
             Some(Step::Close) => ctx.send_viewport_cmd(ViewportCommand::Close),
         }
         self.waiting_since = None;

@@ -149,12 +149,6 @@ impl Snapshot {
             update: board.updates.state.lock().unwrap().clone(),
         }
     }
-
-    pub fn peer_name(&self) -> String {
-        let on_board = self.link.members.iter().find(|m| Some(&m.id) == self.link.other.as_ref());
-        let name = on_board.map(|m| m.name.clone()).or_else(|| self.config.peer.as_ref()?.name.clone());
-        name.unwrap_or_else(|| "the other PC".into())
-    }
 }
 
 /// A bar across the window.
@@ -207,7 +201,7 @@ impl Window {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     self.allow_button(ui);
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.add(egui::Label::new("Windows Firewall is keeping the other PC out.").wrap());
+                        ui.add(egui::Label::new("Windows Firewall is keeping other PCs out.").wrap());
                     });
                 });
             });
@@ -279,12 +273,15 @@ impl Window {
     /// Prints what the window shows, for tests.
     fn report(&mut self, s: &Snapshot, title: &str) {
         println!("== {} {title}", s.config.display_name());
-        println!("   board {:?}, line: {}", s.config.boards[s.config.board].name, s.line_text().0);
+        println!("   board {:?}", s.config.boards[s.config.board].name);
         s.report_station();
         s.report_updates();
         println!("   refused {} datagrams", self.board.net.refused.load(Relaxed));
-        for r in s.incoming() {
-            println!("   incoming {:?} color {:?} present {}", r.title, s.color_of(&r.what), r.present);
+        for pc in s.link.pcs() {
+            println!("   line to {:?}: {}", pc.name, s.line_text(pc).0);
+            for r in s.incoming(pc) {
+                println!("   incoming {:?} from {:?} color {:?} present {}", r.title, pc.name, s.color_of(&r.what), r.present);
+            }
         }
         for r in s.inputs().shown {
             println!("   input {:?}: {}{}", r.title, r.subtitle, if r.warn { "  (!)" } else { "" });
@@ -300,13 +297,15 @@ impl Window {
             let v = s.patches.get(p);
             println!(
                 "   cord {:?} -> {:?}: {:?} color {:?} in {:.0} dB out {:.0} dB",
-                s.config.title(&p.from),
+                s.short_title(&p.from),
                 s.dest_name(&p.to),
                 s.health(p).text,
                 s.color_of(&p.from),
                 v.map_or(-120.0, |v| v.level_db),
                 v.map_or(-120.0, |v| v.out_db),
             );
+            let numbers = v.map_or(vec![], |v| v.numbers.iter().map(|(name, n)| format!("{name} {n}")).collect());
+            println!("     {}", numbers.join(", "));
         }
         let lit: Vec<_> = s.levels.iter().map(|(k, l)| format!("{} {l:.0}", k.key())).collect();
         println!("   listening to: {}", lit.join(", "));

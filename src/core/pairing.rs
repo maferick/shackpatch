@@ -23,6 +23,7 @@ use snow::HandshakeState;
 use spake2::{Ed25519Group, Identity, Password, Spake2};
 use zeroize::Zeroizing;
 
+use crate::link::MAX_PCS;
 use crate::secure::{StationKey, noise, random_bytes, read, write};
 use crate::wire::{self, Kind, tidy};
 
@@ -110,6 +111,8 @@ pub enum Refusal {
     /// Too old, used, or there never was one.
     Over = 3,
     NoAnswer = 4,
+    /// The station has as many PCs as it can have.
+    Full = 5,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -195,6 +198,10 @@ impl Host {
             (Kind::PairAsk, None) => {
                 let (theirs, id) = rest.split_at_checked(SPAKE)?;
                 let id = std::str::from_utf8(id).ok()?;
+                // Another member may have let one in since this code was made.
+                if welcome.members.len() >= MAX_PCS && !welcome.members.iter().any(|m| m.id == id) {
+                    return Some(message(Kind::PairNo, number, &[Refusal::Full as u8]));
+                }
                 let (a, b) = identities(id, &self.me);
                 let (state, ours) =
                     Spake2::<Ed25519Group>::start_b(&Password::new(self.code.as_bytes()), &a, &b);
@@ -299,6 +306,7 @@ impl Join {
                 Some(Err(match rest {
                     [1] => Refusal::Wrong,
                     [2] => Refusal::Dead,
+                    [5] => Refusal::Full,
                     _ => Refusal::Over,
                 }))
             }
@@ -442,6 +450,20 @@ mod tests {
                 j.on_message(kind, &vec![3; n]);
             }
         }
+    }
+
+    #[test]
+    fn a_full_station_takes_no_new_pc_but_an_old_one_may_come_back() {
+        let mut full = welcome();
+        full.members = (0..MAX_PCS).map(|i| SavedMember { id: format!("m{i}"), name: String::new(), address: None }).collect();
+        let ask = |h: &mut Host, j: &mut Join, w: &Welcome| {
+            let answer = h.on_message(Kind::PairAsk, parts(&j.tick(0).unwrap().unwrap()).1, w, 0).unwrap();
+            let (kind, body) = parts(&answer);
+            (kind, j.on_message(kind, body).and_then(Result::err))
+        };
+        assert_eq!(ask(&mut host(), &mut join("123456", 0), &full), (Kind::PairNo, Some(Refusal::Full)));
+        full.members[3].id = "n".into();
+        assert_eq!(ask(&mut host(), &mut join("123456", 0), &full), (Kind::PairAnswer, None));
     }
 
     #[test]

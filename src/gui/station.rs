@@ -1,8 +1,11 @@
 //! Pairing in the window: starting a station, adding a PC to it, joining one with a code, and the
 //! list of members in the settings.
+//!
+//! Every text field in the window has an id of its own. The ids that egui makes up depend on what
+//! is drawn before the field, so that a notice that appears would take the typing away from it.
 
-use eframe::egui::{self, Align, Layout, Rect, RichText, TextEdit, Ui, UiBuilder};
-use shackpatch::link::{Found, Status};
+use eframe::egui::{self, Align, Id, Layout, Rect, RichText, TextEdit, Ui, UiBuilder};
+use shackpatch::link::{Found, MAX_PCS, Status};
 use shackpatch::pairing::{HostState, Refusal, TRIES};
 use shackpatch::wire::Age;
 
@@ -38,10 +41,12 @@ pub enum Card {
     /// Settings of a version without pairing, with this other PC.
     Upgrade(String),
     NoStation,
-    /// Alone in a station; the name is of a member that has made a new key since.
-    Alone(Option<String>),
-    /// The PC on the board is there, but without our key.
-    KeyLost,
+    /// This member has made a new key, so it is not in this station any more.
+    NewKey(String),
+    /// Alone in a station.
+    Alone,
+    /// The only other PC, with this name, is there, but without our key.
+    KeyLost(String),
 }
 
 impl Card {
@@ -65,6 +70,7 @@ fn refusal(why: Refusal, host: &str) -> String {
         Refusal::Dead => format!("Too many wrong codes. Click New code on {host} and type that one."),
         Refusal::Over => format!("That code no longer works. Click New code on {host} and type that one."),
         Refusal::NoAnswer => format!("{host} does not answer. Check that it still shows a code."),
+        Refusal::Full => format!("The station of {host} has {MAX_PCS} PCs already, and that is the most it can have."),
     }
 }
 
@@ -90,25 +96,26 @@ impl Snapshot {
     pub fn card(&self, doing: &Doing) -> Card {
         let l = &self.link;
         let alone = l.members.is_empty();
+        let new_key_by = self.config.station.as_ref().and_then(|s| s.new_key_by.as_ref());
+        let shows_code = |h: &&Found| alone || Some(&h.name) == new_key_by;
         if l.adding.is_some() {
             Card::Code
         } else if doing.joining || l.joining.is_some() {
             Card::Join
         } else if doing.starting.is_some() {
             Card::Name
-        } else if alone && !self.hosts().is_empty() {
+        } else if self.hosts().iter().any(shows_code) {
             Card::Join
         } else if l.station.is_none() {
-            match self.config.peer.as_ref().filter(|_| self.config.station.is_none()) {
-                Some(p) => Card::Upgrade(p.name.clone().unwrap_or_else(|| "the other PC".into())),
-                None => Card::NoStation,
-            }
-        } else if alone {
-            Card::Alone(self.config.station.as_ref().and_then(|s| s.new_key_by.clone()))
-        } else if l.status == Status::OtherKey {
-            Card::KeyLost
+            self.config.unpaired.clone().map_or(Card::NoStation, Card::Upgrade)
+        } else if let Some(name) = new_key_by {
+            Card::NewKey(name.clone())
         } else {
-            Card::Nothing
+            match &l.members[..] {
+                [] => Card::Alone,
+                [one] if one.status == Status::OtherKey => Card::KeyLost(one.name.clone()),
+                _ => Card::Nothing,
+            }
         }
     }
 
@@ -129,14 +136,14 @@ impl Snapshot {
             Status::Linked | Status::ShowsAnother => "linked",
             Status::OtherKey => "on, but without the station key",
             Status::CannotHearUs => "cannot hear this PC",
-            Status::Looking | Status::NoPeer => "not seen now",
+            Status::Looking | Status::NotAMember => "not seen now",
         }
     }
 
     /// For tests.
     pub fn report_station(&self) {
         let l = &self.link;
-        println!("   station {:?}, adding {:?}, joining {:?}, on the board {:?}", l.station, l.adding, l.joining, l.other);
+        println!("   station {:?}, adding {:?}, joining {:?}", l.station, l.adding, l.joining);
         l.members.iter().for_each(|m| println!("   member {:?} {:?}", m.name, m.status));
         l.found.iter().for_each(|f| println!("   nearby {:?} at {} {:?} adding {}", f.name, f.addr, f.age, f.adding));
     }
@@ -165,27 +172,30 @@ impl Window {
                     small(ui, "PCs in the same station link by themselves, and nobody else gets in. Start a station here, or join one from another PC.");
                     self.two_ways(ui);
                 }
-                Card::Alone(new_key_by) => {
-                    let station = s.link.station.as_deref().unwrap_or_default();
-                    let (head, text) = match new_key_by {
-                        Some(name) => (
-                            format!("{name} has made a new station key."),
-                            format!("To link again, click Add a PC on {name} and type the code here."),
-                        ),
-                        None => (
-                            format!("This PC is the only one in station {station}."),
-                            "Add a PC shows a code to type on the other PC. After that they link by themselves.".into(),
-                        ),
-                    };
-                    ui.label(RichText::new(head).font(strong(15.0)));
-                    small(ui, &text);
-                    self.add_or_join(ui, new_key_by.is_none());
+                Card::NewKey(name) => {
+                    ui.label(RichText::new(format!("{name} has made a new station key.")).font(strong(15.0)));
+                    small(ui, &format!("To link with it again, click Add a PC on {name} and type the code here."));
+                    ui.horizontal(|ui| {
+                        self.join_button(ui, true);
+                        // While others still link with the old key, staying with them is a choice.
+                        let stay = if s.link.members.is_empty() { "Not now" } else { "Stay with the others" };
+                        let r = ui.button(stay);
+                        self.mark("not now", r.rect);
+                        if r.clicked() {
+                            self.board.key_replaced_by(None);
+                        }
+                    });
                 }
-                Card::KeyLost => {
-                    let peer = s.peer_name();
+                Card::Alone => {
+                    let station = s.link.station.as_deref().unwrap_or_default();
+                    ui.label(RichText::new(format!("This PC is the only one in station {station}.")).font(strong(15.0)));
+                    small(ui, "Add a PC shows a code to type on another PC. After that they link by themselves.");
+                    self.add_or_join(ui);
+                }
+                Card::KeyLost(peer) => {
                     ui.label(RichText::new(format!("{peer} is on, but does not have the key of this station.")).font(strong(15.0)));
                     small(ui, &format!("Add it again here, or type a code that {peer} shows."));
-                    self.add_or_join(ui, true);
+                    self.add_or_join(ui);
                 }
             }
         });
@@ -202,20 +212,24 @@ impl Window {
         });
     }
 
-    fn add_or_join(&mut self, ui: &mut Ui, add_first: bool) {
+    fn add_or_join(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            if !add_first {
-                self.join_button(ui, true);
-            }
-            let r = if add_first { ui.add(primary("Add a PC")) } else { ui.button("Add a PC") };
+            let r = ui.add(primary("Add a PC"));
             self.mark("add pc", r.rect);
             if r.clicked() {
-                self.board.add_pc();
+                self.add_pc();
             }
-            if add_first {
-                self.join_button(ui, false);
-            }
+            self.join_button(ui, false);
         });
+    }
+
+    /// False if there is no room.
+    fn add_pc(&mut self) -> bool {
+        let result = self.board.add_pc();
+        if let Err(why) = &result {
+            self.say(why);
+        }
+        result.is_ok()
     }
 
     fn join_button(&mut self, ui: &mut Ui, first: bool) {
@@ -233,7 +247,7 @@ impl Window {
         small(ui, "Your call sign, for example. It only helps you to tell stations apart.");
         let mut keep = true;
         ui.horizontal(|ui| {
-            let edit = TextEdit::singleline(&mut name).char_limit(40).hint_text(s.config.display_name()).desired_width(220.0);
+            let edit = TextEdit::singleline(&mut name).id(Id::unique("station name")).char_limit(40).hint_text(s.config.display_name()).desired_width(220.0);
             let r = ui.add(edit);
             self.mark("station name", r.rect);
             let entered = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -292,7 +306,7 @@ impl Window {
                 let r = ui.add(primary("New code"));
                 self.mark("new code", r.rect);
                 if r.clicked() {
-                    self.board.add_pc();
+                    self.add_pc();
                 }
             }
             let r = ui.button("Close");
@@ -305,6 +319,7 @@ impl Window {
 
     fn join_card(&mut self, ui: &mut Ui, s: &Snapshot) {
         let hosts = s.hosts();
+        // Of a PC with a new key that shows a code, that is the one.
         let host = hosts.iter().find(|h| Some(&h.id) == self.doing.host.as_ref()).or(hosts.first()).copied();
         let Some(host) = host else {
             ui.label(RichText::new("Join a station").font(strong(15.0)));
@@ -332,13 +347,14 @@ impl Window {
         });
         let busy = matches!(s.link.joining, Some((_, None)));
         match &s.link.joining {
-            Some((name, Some(why @ (Refusal::Wrong | Refusal::NoAnswer)))) => ui.label(RichText::new(refusal(*why, name)).color(STRIP.warn_text)),
+            Some((name, Some(why @ (Refusal::Wrong | Refusal::NoAnswer | Refusal::Full)))) => ui.label(RichText::new(refusal(*why, name)).color(STRIP.warn_text)),
             Some((_, None)) => small(ui, "Checking the code…"),
             _ if s.link.station.is_some() => small(ui, "This PC then leaves the station it is in now."),
             _ => small(ui, "You need to do this only once."),
         };
         ui.horizontal(|ui| {
             let edit = TextEdit::singleline(&mut self.doing.code)
+                .id(Id::unique("code"))
                 .char_limit(12)
                 .font(strong(24.0))
                 .hint_text(RichText::new("000 000").font(strong(24.0)).color(STRIP.off))
@@ -379,18 +395,20 @@ impl Window {
             self.after_station_click(s, before, beside);
             return;
         };
-        ui.label(format!("In station {station}"));
+        let count = s.link.members.len() + 1;
+        let pcs = if count == 1 { "1 PC".into() } else { format!("{count} PCs") };
+        ui.label(format!("Station {station}, {pcs} of at most {MAX_PCS}"));
         ui.horizontal(|ui| {
             ui.label(format!("{} (this PC)", s.config.display_name()));
         });
         for m in &s.link.members {
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if s.link.other.as_ref() != Some(&m.id) {
-                        let r = ui.button("Put on the board");
-                        self.mark(&format!("show:{}", m.name), r.rect);
-                        if r.clicked() {
-                            self.board.choose_other(&m.id);
+                    if matches!(m.status, Status::Looking | Status::OtherKey) {
+                        let r = ui.button("Forget");
+                        self.mark(&format!("forget:{}", m.name), r.rect);
+                        if r.on_hover_text("Takes a PC that is gone for good off this list. It does not shut it out: that takes a new station key.").clicked() {
+                            self.board.forget(&m.id);
                         }
                     }
                     ui.label(RichText::new(s.member_text(m.status)).font(body(13.0)).color(pal(ui.ctx()).muted));
@@ -407,8 +425,7 @@ impl Window {
         }
         let r = ui.button("Add a PC");
         self.mark("settings add pc", r.rect);
-        if r.clicked() {
-            self.board.add_pc();
+        if r.clicked() && self.add_pc() {
             self.settings_open &= beside;
         }
         ui.add_space(4.0);

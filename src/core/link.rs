@@ -1,6 +1,9 @@
-//! The station as seen from this PC: its members, a protected session with each of them, which one
-//! is on the board as "the other PC", and who else is seen nearby. The caller owns the socket and
-//! passes the time in.
+//! The station as seen from this PC: its members, a protected session with each of them, what each
+//! of them offers, and who else is seen nearby. The caller owns the socket and passes the time in.
+//!
+//! All members link to each other directly, and what goes on with one has no effect on the others.
+//! Version 0.2 showed only one other PC at a time. It says so in its messages, see
+//! `Status::ShowsAnother`, and is otherwise treated like any member.
 //!
 //! A member is known by its id, and only by what arrives through a session. Beacons, which anyone
 //! can forge, fill the list of PCs seen nearby and nothing else. The one use made of that list is
@@ -22,6 +25,8 @@ const GREET_EVERY_NS: u64 = 2_000_000_000;
 /// A linking takes a moment; before this there is no reason to worry anybody.
 const PATIENCE_NS: u64 = 5_000_000_000;
 const MAX_FOUND: usize = 64;
+/// How many PCs a station can have, this one included.
+pub const MAX_PCS: usize = 6;
 
 /// A PC seen nearby. Nothing here is certain.
 #[derive(Clone, Debug, PartialEq)]
@@ -37,15 +42,15 @@ pub struct Found {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
-    /// There is no other member.
-    NoPeer,
+    /// It is not in the station.
+    NotAMember,
     /// Nothing heard from that PC.
     Looking,
     /// A PC with that id is on, but it does not answer to this station's key.
     OtherKey,
     /// It talks to this PC but reports hearing nothing back.
     CannotHearUs,
-    /// It is linked, but has another member on its board.
+    /// It is linked, but shows another member on its board. Only version 0.2 does that.
     ShowsAnother,
     Linked,
 }
@@ -55,14 +60,24 @@ pub enum Event {
     Send(SocketAddr, Vec<u8>),
     /// The members or their names or addresses changed; worth saving.
     Changed,
-    /// The PC on the board pulled these lines on purpose.
-    LinesPulled(Vec<String>),
-    /// The PC on the board closed ShackPatch, or is no longer with us.
-    Gone,
+    /// The member with this id pulled these lines on purpose.
+    LinesPulled(String, Vec<String>),
+    /// The member with this id closed ShackPatch, or is no longer with us.
+    Gone(String),
     /// This member left the station.
     MemberLeft(String),
     /// This member has a new station key.
     NewKey(String),
+    /// A PC with this name has the key, but the station is full.
+    Full(String),
+}
+
+/// What this PC offers to one member.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Offer {
+    pub lines: Vec<Line>,
+    /// Labels it has on one of its boards, but not on the one in use.
+    pub resting: Vec<String>,
 }
 
 #[derive(Default)]
@@ -77,9 +92,7 @@ struct Member {
     shows_us: bool,
     /// Which ShackPatch it runs; empty if it did not say.
     version: String,
-    lines: Vec<Line>,
-    /// Labels it still has on one of its boards, but not on the one in use.
-    resting: Vec<String>,
+    offer: Offer,
 }
 
 pub struct Link {
@@ -87,8 +100,8 @@ pub struct Link {
     pub name: String,
     sessions: Option<Sessions>,
     members: BTreeMap<String, Member>,
-    /// The member on the board.
-    other: Option<String>,
+    /// The PC that was last turned away because the station is full.
+    turned_away: Option<String>,
     found: BTreeMap<String, Found>,
     /// A hello is due now, because something is new.
     pub hurry: bool,
@@ -112,34 +125,39 @@ impl Link {
             name,
             sessions: None,
             members: BTreeMap::new(),
-            other: None,
+            turned_away: None,
             found: BTreeMap::new(),
             hurry: false,
         }
     }
 
-    /// Becomes a member of the station with this key, in place of any other. `other` is the member
-    /// to have on the board.
-    pub fn enter(&mut self, key: StationKey, members: Vec<SavedMember>, other: Option<String>) {
+    /// Becomes a member of the station with this key, in place of any other.
+    pub fn enter(&mut self, key: StationKey, members: Vec<SavedMember>) {
         self.leave();
         self.sessions = Some(Sessions::new(key, self.id.clone()));
         for m in members.into_iter().filter(|m| m.id != self.id) {
             self.members.insert(m.id, Member { name: m.name, addr: m.address, ..Member::default() });
         }
-        self.other = other.filter(|o| self.members.contains_key(o));
-        self.choose_somebody();
     }
 
     pub fn leave(&mut self) {
         self.sessions = None;
         self.members.clear();
-        self.other = None;
+        self.turned_away = None;
     }
 
-    fn choose_somebody(&mut self) {
-        if self.other.is_none() {
-            self.other = self.members.keys().next().cloned();
+    /// Takes a member off the list. If it is still in the station, it comes back by itself.
+    pub fn forget(&mut self, id: &str) {
+        self.members.remove(id);
+        self.found.remove(id);
+        if let Some(s) = &mut self.sessions {
+            s.forget(id);
         }
+    }
+
+    /// There is no room for another PC.
+    pub fn full(&self) -> bool {
+        self.members.len() + 1 >= MAX_PCS
     }
 
     pub fn key(&self) -> Option<&StationKey> {
@@ -151,37 +169,15 @@ impl Link {
         self.members.iter().map(saved).collect()
     }
 
-    /// The id of the member on the board.
-    pub fn other(&self) -> Option<&String> {
-        self.other.as_ref()
-    }
-
-    pub fn set_other(&mut self, id: &str) {
-        if self.members.contains_key(id) {
-            self.other = Some(id.into());
-            self.hurry = true;
-        }
-    }
-
-    fn on_board(&self) -> Option<&Member> {
-        self.members.get(self.other.as_ref()?)
-    }
-
-    pub fn other_name(&self) -> Option<&str> {
-        self.on_board().map(|m| m.name.as_str())
-    }
-
     pub fn found(&self) -> impl Iterator<Item = &Found> {
         self.found.values()
     }
 
-    pub fn status(&self, now: u64) -> Status {
-        self.other.as_ref().map_or(Status::NoPeer, |id| self.status_of(id, now))
-    }
-
     pub fn status_of(&self, id: &str, now: u64) -> Status {
-        let Some(m) = self.members.get(id) else { return Status::NoPeer };
-        let on = |f: &&Found| f.last_ns - f.first_ns > PATIENCE_NS && f.age == Age::Same;
+        let Some(m) = self.members.get(id) else { return Status::NotAMember };
+        // A PC that just went off was seen until its last hello, which says nothing about its key.
+        let after = m.hello_ns.map_or(0, |at| at + LOST_AFTER_NS);
+        let on = |f: &&Found| f.last_ns - f.first_ns > PATIENCE_NS && f.age == Age::Same && f.last_ns >= after;
         if fresh(m.hello_ns, now, LOST_AFTER_NS) {
             match (m.hears_us, m.shows_us) {
                 (false, _) => Status::CannotHearUs,
@@ -207,24 +203,26 @@ impl Link {
         self.found.get(id).map_or(Age::Same, |f| f.age)
     }
 
-    /// Lines the PC on the board offers right now.
-    pub fn lines(&self, now: u64) -> &[Line] {
-        self.on_board().filter(|m| fresh(m.hello_ns, now, LOST_AFTER_NS)).map_or(&[], |m| &m.lines)
+    /// Lines a member offers right now.
+    pub fn lines(&self, id: &str, now: u64) -> &[Line] {
+        self.members.get(id).filter(|m| fresh(m.hello_ns, now, LOST_AFTER_NS)).map_or(&[], |m| &m.offer.lines)
     }
 
-    pub fn resting(&self) -> &[String] {
-        self.on_board().map_or(&[], |m| &m.resting)
+    /// Whether a member has this line on a board that it is not using now.
+    pub fn is_resting(&self, id: &str, label: &str) -> bool {
+        self.members.get(id).is_some_and(|m| m.offer.resting.iter().any(|r| r == label))
     }
 
-    /// The lines it last offered, also when its messages have stopped for a moment.
-    pub fn last_lines(&self) -> &[Line] {
-        self.on_board().map_or(&[], |m| &m.lines)
+    /// The lines each member last offered, also when its messages have stopped for a moment.
+    pub fn last_lines(&self) -> impl Iterator<Item = (&String, &Line)> {
+        self.members.iter().flat_map(|(id, m)| m.offer.lines.iter().map(move |l| (id, l)))
     }
 
-    /// Where sound for the PC on the board goes, while linked.
-    pub fn target(&self, now: u64) -> Option<(Arc<Session>, SocketAddr)> {
-        let id = self.other.as_ref().filter(|_| self.status(now) == Status::Linked)?;
-        Some((self.sessions.as_ref()?.current(id)?.clone(), self.members[id].addr?))
+    /// Where sound for each linked member goes.
+    pub fn targets(&self, now: u64) -> BTreeMap<String, (Arc<Session>, SocketAddr)> {
+        let Some(sessions) = &self.sessions else { return BTreeMap::new() };
+        let linked = self.members.iter().filter(|(id, _)| self.status_of(id, now) == Status::Linked);
+        linked.filter_map(|(id, m)| Some((id.clone(), (sessions.current(id)?.clone(), m.addr?)))).collect()
     }
 
     /// Every session that sound and messages may arrive through.
@@ -232,18 +230,18 @@ impl Link {
         self.sessions.as_ref().map_or(vec![], Sessions::all)
     }
 
-    /// A hello for every member with a session. Only the one on the board gets the lines.
-    pub fn hellos(&mut self, lines: &[Line], resting: &[String], now: u64) -> Vec<(SocketAddr, Vec<u8>)> {
+    /// A hello for every member with a session, each with the lines that are for that member.
+    pub fn hellos(&mut self, offers: &BTreeMap<String, Offer>, now: u64) -> Vec<(SocketAddr, Vec<u8>)> {
         self.hurry = false;
         let Some(sessions) = &self.sessions else { return vec![] };
         let hello = |(id, m): (&String, &Member)| {
-            let shows = self.other.as_ref() == Some(id);
+            let Offer { lines, resting } = offers.get(id).cloned().unwrap_or_default();
             let message = Message::Hello {
                 name: self.name.clone(),
                 hears: fresh(m.hello_ns, now, LOST_AFTER_NS),
-                shows,
-                lines: if shows { lines.to_vec() } else { vec![] },
-                resting: if shows { resting.to_vec() } else { vec![] },
+                shows: true,
+                lines,
+                resting,
                 version: env!("CARGO_PKG_VERSION").into(),
             };
             Some((m.addr?, seal(sessions.current(id)?, &message)?))
@@ -325,6 +323,14 @@ impl Link {
             Message::Hello { name, hears, shows, lines, resting, version } => {
                 // Whoever has the station key is a member, also when another member let it in.
                 let new = !self.members.contains_key(id);
+                if new && self.full() {
+                    // Once is enough: it keeps trying.
+                    if self.turned_away.as_ref() != Some(id) {
+                        self.turned_away = Some(id.clone());
+                        events.push(Event::Full(name));
+                    }
+                    return events;
+                }
                 let m = self.members.entry(id.clone()).or_default();
                 if new || m.name != name || m.addr != Some(from) {
                     (m.name, m.addr) = (name, Some(from));
@@ -337,18 +343,16 @@ impl Link {
                 m.version = version;
                 (m.hears_us, m.shows_us) = (hears, shows);
                 let kept = |old: &String| lines.iter().any(|l| l.label == *old) || resting.contains(old);
-                let pulled: Vec<String> = m.lines.iter().map(|l| &l.label).filter(|l| !kept(l)).cloned().collect();
-                (m.lines, m.resting) = (lines, resting);
-                // With another PC on its board, it offers us nothing for now.
-                if shows && !pulled.is_empty() && self.other.as_ref() == Some(id) {
-                    events.push(Event::LinesPulled(pulled));
+                let pulled: Vec<String> = m.offer.lines.iter().map(|l| &l.label).filter(|l| !kept(l)).cloned().collect();
+                m.offer = Offer { lines, resting };
+                // While version 0.2 shows another PC, it offers us nothing, but it pulled nothing.
+                if shows && !pulled.is_empty() {
+                    events.push(Event::LinesPulled(id.clone(), pulled));
                 }
-                self.choose_somebody();
             }
             Message::Bye { why } => {
-                let on_board = self.other.as_ref() == Some(id);
-                if on_board {
-                    events.push(Event::Gone);
+                if self.members.contains_key(id) {
+                    events.push(Event::Gone(id.clone()));
                 }
                 if let Some(m) = self.members.get_mut(id) {
                     (m.hello_ns, m.knocked_ns, m.hears_us) = (None, None, false);
@@ -356,12 +360,9 @@ impl Link {
                     m.greeted_ns = Some(now);
                 }
                 self.found.remove(id);
-                if why != Goodbye::Closing {
-                    let name = self.members.remove(id).map(|m| m.name).unwrap_or_default();
-                    if on_board {
-                        self.other = None;
-                        self.choose_somebody();
-                    }
+                if why != Goodbye::Closing
+                    && let Some(name) = self.members.remove(id).map(|m| m.name)
+                {
                     events.push(if why == Goodbye::NewKey { Event::NewKey(name) } else { Event::MemberLeft(name) });
                     events.push(Event::Changed);
                 }
@@ -398,18 +399,52 @@ mod tests {
     struct Pc {
         n: u8,
         link: Link,
+        /// What it offers to all others.
         lines: Vec<Line>,
         resting: Vec<String>,
+        /// What it offers to one of them instead.
+        only: BTreeMap<String, Offer>,
+        /// As version 0.2 behaves with this member on its board.
+        shows: Option<String>,
         events: Vec<Event>,
     }
 
     fn pc(n: u8, key: &StationKey, others: &[u8]) -> Pc {
         let mut link = Link::new(format!("id{n}"), format!("PC{n}"));
-        link.enter(key.clone(), others.iter().map(|o| saved(*o)).collect(), None);
-        Pc { n, link, lines: vec![], resting: vec![], events: vec![] }
+        link.enter(key.clone(), others.iter().map(|o| saved(*o)).collect());
+        Pc { n, link, lines: vec![], resting: vec![], only: BTreeMap::new(), shows: None, events: vec![] }
     }
 
     impl Pc {
+        fn hellos(&mut self, now: u64) -> Vec<(SocketAddr, Vec<u8>)> {
+            let offer = Offer { lines: self.lines.clone(), resting: self.resting.clone() };
+            if let Some(on_board) = &self.shows {
+                self.link.hurry = false;
+                let hello = |m: SavedMember| {
+                    let shows = m.id == *on_board;
+                    let Offer { lines, resting } = if shows { offer.clone() } else { Offer::default() };
+                    let hears = fresh(self.link.members[&m.id].hello_ns, now, LOST_AFTER_NS);
+                    let name = self.link.name.clone();
+                    let hello = Message::Hello { name, hears, shows, lines, resting, version: "0.2.0".into() };
+                    Some((m.address?, seal(self.link.sessions.as_ref()?.current(&m.id)?, &hello)?))
+                };
+                return self.link.members().into_iter().filter_map(hello).collect();
+            }
+            let offers = (1..=9).map(|n| format!("id{n}")).map(|id| {
+                let o = self.only.get(&id).unwrap_or(&offer).clone();
+                (id, o)
+            });
+            self.link.hellos(&offers.collect(), now)
+        }
+
+        fn status(&self, n: u8, now: u64) -> Status {
+            self.link.status_of(&format!("id{n}"), now)
+        }
+
+        fn lines(&self, n: u8, now: u64) -> &[Line] {
+            self.link.lines(&format!("id{n}"), now)
+        }
+
         fn receive(&mut self, d: &[u8], from: SocketAddr, now: u64) -> Vec<(SocketAddr, Vec<u8>)> {
             let events = match read(d) {
                 Datagram::Beacon(b, age) => {
@@ -447,8 +482,7 @@ mod tests {
             for p in pcs.iter_mut() {
                 let mut out = p.link.tick(now);
                 if now % (S / 2) == 0 || p.link.hurry {
-                    let (lines, resting) = (p.lines.clone(), p.resting.clone());
-                    out.extend(p.link.hellos(&lines, &resting, now));
+                    out.extend(p.hellos(now));
                 }
                 air.extend(out.into_iter().map(|(to, d)| (addr(p.n), to, d)));
             }
@@ -486,7 +520,7 @@ mod tests {
         // After an update it speaks a language we do not know.
         let beacon = b.link.beacon(true, false);
         a.link.on_beacon(beacon, Age::Newer, addr(2), 8 * S);
-        assert_eq!((a.link.status(8 * S), a.link.age_of("id2")), (Status::Looking, Age::Newer));
+        assert_eq!((a.status(2, 8 * S), a.link.age_of("id2")), (Status::Looking, Age::Newer));
     }
 
     #[test]
@@ -495,13 +529,13 @@ mod tests {
         // Only one of them knows the other; that is how it is right after joining.
         let (mut a, mut b) = (pc(1, &key, &[2]), pc(2, &key, &[]));
         a.lines = vec![line("Radio", 5)];
-        assert_eq!((a.link.status(0), b.link.status(0)), (Status::Looking, Status::NoPeer));
+        assert_eq!((a.status(2, 0), b.status(1, 0)), (Status::Looking, Status::NotAMember));
         run(&mut [&mut a, &mut b], 0, S, all);
-        assert_eq!((a.link.status(S), b.link.status(S)), (Status::Linked, Status::Linked));
-        assert_eq!(b.link.lines(S), [line("Radio", 5)]);
-        assert_eq!((b.link.other_name(), b.events.as_slice()), (Some("PC1"), &[Event::Changed][..]));
+        assert_eq!((a.status(2, S), b.status(1, S)), (Status::Linked, Status::Linked));
+        assert_eq!(b.lines(1, S), [line("Radio", 5)]);
+        assert_eq!(b.events, [Event::Changed]);
         assert_eq!(b.link.members(), [saved(1)]);
-        assert!(a.link.target(S).unwrap().1 == addr(2));
+        assert!(a.link.targets(S)["id2"].1 == addr(2));
     }
 
     #[test]
@@ -509,16 +543,29 @@ mod tests {
         let (mut a, mut b) = (pc(1, &StationKey::new_random(), &[2]), pc(2, &StationKey::new_random(), &[1]));
         a.lines = vec![line("Evil", 5)];
         run(&mut [&mut a, &mut b], 0, 10 * S, all);
-        for p in [&a, &b] {
-            assert_eq!(p.link.status(10 * S), Status::Looking);
-            assert!(p.link.sessions().is_empty() && p.events.is_empty() && p.link.target(10 * S).is_none());
+        for (p, other) in [(&a, 2), (&b, 1)] {
+            assert_eq!(p.status(other, 10 * S), Status::Looking);
+            assert!(p.link.sessions().is_empty() && p.events.is_empty() && p.link.targets(10 * S).is_empty());
         }
         // They do see each other's beacons, which gives a better hint than "looking".
         for t in [10 * S, 16 * S] {
             let d = b.link.beacon(true, false).encode();
             a.receive(&d, addr(2), t);
         }
-        assert_eq!(a.link.status(16 * S), Status::OtherKey);
+        assert_eq!(a.status(2, 16 * S), Status::OtherKey);
+    }
+
+    #[test]
+    fn a_member_that_goes_off_is_not_called_a_stranger() {
+        let key = StationKey::new_random();
+        let (mut a, mut b) = (pc(1, &key, &[2]), pc(2, &key, &[1]));
+        run(&mut [&mut a, &mut b], 0, 2 * S, all);
+        let beacon = b.link.beacon(true, false).encode();
+        a.receive(&beacon, addr(2), 2 * S);
+        run(&mut [&mut a, &mut b], 2 * S, 10 * S, all);
+        a.receive(&beacon, addr(2), 10 * S);
+        assert_eq!(a.status(2, 10 * S), Status::Linked);
+        assert_eq!(a.status(2, 16 * S), Status::Looking);
     }
 
     #[test]
@@ -530,19 +577,19 @@ mod tests {
         a.lines = vec![line("Tone", 6)];
         a.resting = vec!["Mic".into()];
         run(&mut [&mut a, &mut b], S, 2 * S, all);
-        assert_eq!(b.events, [Event::LinesPulled(vec!["Radio".into()])]);
-        assert_eq!(b.link.resting(), ["Mic"]);
+        assert_eq!(b.events, [Event::LinesPulled("id1".into(), vec!["Radio".into()])]);
+        assert!(b.link.is_resting("id1", "Mic") && !b.link.is_resting("id1", "Radio"));
         // The other PC vanishes: its lines are gone, but nothing was pulled.
         b.events.clear();
         run(&mut [&mut b], 2 * S, 9 * S, all);
-        assert_eq!((b.link.lines(9 * S), b.link.status(9 * S)), (&[][..], Status::Looking));
-        assert_eq!(b.link.last_lines().len(), 1);
+        assert_eq!((b.lines(1, 9 * S), b.status(1, 9 * S)), (&[][..], Status::Looking));
+        assert_eq!(b.link.last_lines().count(), 1);
         // It restarts with a new stream id: same line, nothing pulled, new keys, no help needed.
         let mut a = pc(1, &key, &[2]);
         (a.lines, a.resting) = (vec![line("Tone", 9)], vec!["Mic".into()]);
         run(&mut [&mut a, &mut b], 9 * S, 12 * S, all);
-        assert_eq!((b.link.lines(12 * S), b.events.len()), (&[line("Tone", 9)][..], 0));
-        assert_eq!(a.link.status(12 * S), Status::Linked);
+        assert_eq!((b.lines(1, 12 * S), b.events.len()), (&[line("Tone", 9)][..], 0));
+        assert_eq!(a.status(2, 12 * S), Status::Linked);
     }
 
     #[test]
@@ -553,21 +600,21 @@ mod tests {
         let tape = run(&mut [&mut a, &mut b], 0, 3 * S, all);
         assert!(tape.len() > 10);
         // Against both PCs as they run, and against both after a restart.
-        let lines = b.link.lines(3 * S).to_vec();
+        let lines = b.lines(1, 3 * S).to_vec();
         let (mut a2, mut b2) = (pc(1, &key, &[2]), pc(2, &key, &[1]));
         for (now, from, to, d) in &tape {
             for p in [&mut a, &mut b, &mut a2, &mut b2].into_iter().filter(|p| addr(p.n) == *to) {
                 p.receive(d, *from, 20 * S + now);
             }
         }
-        for p in [&a, &b, &a2, &b2] {
-            assert!(!matches!(p.link.status(23 * S), Status::Linked | Status::ShowsAnother));
-            assert!(p.link.lines(23 * S).is_empty() && p.events.is_empty() && p.link.target(23 * S).is_none());
+        for (p, other) in [(&a, 2), (&b, 1), (&a2, 2), (&b2, 1)] {
+            assert!(!matches!(p.status(other, 23 * S), Status::Linked | Status::ShowsAnother));
+            assert!(p.lines(other, 23 * S).is_empty() && p.events.is_empty() && p.link.targets(23 * S).is_empty());
         }
-        assert_eq!(b.link.last_lines(), lines);
+        assert!(b.link.last_lines().map(|l| l.1).eq(&lines));
         // And the real ones still find each other.
         run(&mut [&mut a2, &mut b], 23 * S, 27 * S, all);
-        assert_eq!(b.link.status(27 * S), Status::Linked);
+        assert_eq!(b.status(1, 27 * S), Status::Linked);
     }
 
     #[test]
@@ -579,10 +626,10 @@ mod tests {
             for (_, d) in a.link.byes(why) {
                 b.receive(&d, addr(1), S);
             }
-            assert_eq!(b.events[0], Event::Gone);
+            assert_eq!(b.events[0], Event::Gone("id1".into()));
             assert!(b.link.sessions().is_empty() && b.link.key().is_some());
             match why {
-                Goodbye::Closing => assert_eq!((b.link.status(S), b.events.len()), (Status::Looking, 1)),
+                Goodbye::Closing => assert_eq!((b.status(1, S), b.events.len()), (Status::Looking, 1)),
                 Goodbye::Leaving => assert_eq!(b.events[1], Event::MemberLeft("PC1".into())),
                 Goodbye::NewKey => assert_eq!(b.events[1], Event::NewKey("PC1".into())),
             }
@@ -596,32 +643,92 @@ mod tests {
         let (mut a, mut b) = (pc(1, &key, &[2]), pc(2, &key, &[1]));
         // b's messages reach a, a's do not reach b: there can be no session.
         run(&mut [&mut a, &mut b], 0, 5 * S, |from, _| from == 2);
-        assert_eq!((a.link.status(5 * S), b.link.status(5 * S)), (Status::CannotHearUs, Status::Looking));
+        assert_eq!((a.status(2, 5 * S), b.status(1, 5 * S)), (Status::CannotHearUs, Status::Looking));
         run(&mut [&mut a, &mut b], 5 * S, 8 * S, all);
-        assert_eq!((a.link.status(8 * S), b.link.status(8 * S)), (Status::Linked, Status::Linked));
+        assert_eq!((a.status(2, 8 * S), b.status(1, 8 * S)), (Status::Linked, Status::Linked));
     }
 
     #[test]
-    fn a_third_member_has_a_session_but_does_not_take_over_the_board() {
+    fn four_pcs_link_each_with_each_and_every_pair_has_its_own_lines() {
         let key = StationKey::new_random();
-        let (mut a, mut b, mut c) = (pc(1, &key, &[2]), pc(2, &key, &[1]), pc(3, &key, &[1, 2]));
-        a.lines = vec![line("Radio", 5)];
-        run(&mut [&mut a, &mut b], 0, S, all);
-        c.link.set_other("id2");
-        c.lines = vec![line("Mine", 5)];
+        // They only know the first one.
+        let mut pcs = [pc(1, &key, &[]), pc(2, &key, &[1]), pc(3, &key, &[1, 2]), pc(4, &key, &[1, 2, 3])];
+        for p in &mut pcs {
+            for other in 1..=4 {
+                let own = Offer { lines: vec![line("Mic", p.n as u32 * 10 + other)], resting: vec![] };
+                p.only.insert(format!("id{other}"), own);
+            }
+        }
+        run(&mut pcs.iter_mut().collect::<Vec<_>>(), 0, 5 * S, all);
+        for p in &pcs {
+            for other in (1..=4).filter(|o| *o != p.n) {
+                assert_eq!(p.status(other, 5 * S), Status::Linked);
+                assert_eq!(p.lines(other, 5 * S), [line("Mic", other as u32 * 10 + p.n as u32)]);
+            }
+            assert_eq!(p.link.targets(5 * S).len(), 3);
+        }
+        // One pulls its line to one other, one closes. Nobody else notices anything.
+        pcs.iter_mut().for_each(|p| p.events.clear());
+        pcs[0].only.insert("id2".into(), Offer::default());
+        let [a, b, c, d] = &mut pcs;
+        for (to, bytes) in d.link.byes(Goodbye::Closing) {
+            let p = [&mut *a, b, c].into_iter().find(|p| addr(p.n) == to).unwrap();
+            p.receive(&bytes, addr(4), 5 * S);
+        }
+        run(&mut [a, b, c], 5 * S, 9 * S, all);
+        let gone = || Event::Gone("id4".into());
+        assert_eq!((&a.events, &c.events), (&vec![gone()], &vec![gone()]));
+        assert_eq!(b.events, [gone(), Event::LinesPulled("id1".into(), vec!["Mic".into()])]);
+        for (p, other) in [(&a, 2), (&a, 3), (&b, 1), (&b, 3), (&c, 1), (&c, 2)] {
+            assert_eq!((p.status(other, 9 * S), p.status(4, 9 * S)), (Status::Linked, Status::Looking));
+        }
+        // It comes back.
+        let mut d = pc(4, &key, &[1, 2, 3]);
+        run(&mut [a, b, c, &mut d], 9 * S, 12 * S, all);
+        assert!([a, b, c].iter().all(|p| p.status(4, 12 * S) == Status::Linked && p.link.targets(12 * S).len() == 3));
+    }
+
+    #[test]
+    fn a_seventh_pc_is_turned_away_and_the_six_do_not_notice() {
+        let key = StationKey::new_random();
+        let mut pcs: Vec<Pc> = (1..=6).map(|n| pc(n, &key, &(1..n).collect::<Vec<_>>())).collect();
+        run(&mut pcs.iter_mut().collect::<Vec<_>>(), 0, 5 * S, all);
+        assert!(pcs.iter().all(|p| p.link.full() && p.link.targets(5 * S).len() == 5));
+        pcs.iter_mut().for_each(|p| p.events.clear());
+        // Let in by a version that knows no limit.
+        let mut late = pc(7, &key, &[1]);
+        late.lines = vec![line("Seventh", 7)];
+        run(&mut pcs.iter_mut().chain([&mut late]).collect::<Vec<_>>(), 5 * S, 20 * S, all);
+        assert_eq!(pcs[0].events, [Event::Full("PC7".into())]);
+        assert!(pcs.iter().all(|p| p.status(7, 20 * S) == Status::NotAMember && p.link.targets(20 * S).len() == 5));
+        assert!(late.link.targets(20 * S).is_empty());
+        // There is room again.
+        pcs[0].link.forget("id6");
+        assert!(!pcs[0].link.full());
+    }
+
+    #[test]
+    fn version_0_2_works_with_the_one_pc_it_shows() {
+        let key = StationKey::new_random();
+        let (mut old, mut b, mut c) = (pc(1, &key, &[2, 3]), pc(2, &key, &[1, 3]), pc(3, &key, &[1, 2]));
+        old.shows = Some("id2".into());
+        old.lines = vec![line("Radio", 5)];
         b.lines = vec![line("Voice", 8)];
-        run(&mut [&mut a, &mut b, &mut c], S, 5 * S, all);
-        assert_eq!(b.link.lines(5 * S), [line("Radio", 5)]);
-        assert_eq!((b.link.status(5 * S), b.link.status_of("id3", 5 * S)), (Status::Linked, Status::Linked));
-        assert_eq!((c.link.status(5 * S), a.link.status_of("id3", 5 * S)), (Status::ShowsAnother, Status::ShowsAnother));
-        assert_eq!((b.link.members().len(), b.link.sessions().len() >= 2), (2, true));
-        // Choosing it is enough to swap.
-        b.link.set_other("id3");
-        run(&mut [&mut a, &mut b, &mut c], 5 * S, 6 * S, all);
-        assert_eq!((b.link.lines(6 * S), c.link.status(6 * S)), (&[line("Mine", 5)][..], Status::Linked));
-        assert_eq!(a.link.status(6 * S), Status::ShowsAnother);
-        // It did not pull its lines, so nobody's cords go.
-        assert!([&a, &b, &c].iter().all(|p| !p.events.iter().any(|e| matches!(e, Event::LinesPulled(_)))));
+        c.lines = vec![line("Mic", 9)];
+        run(&mut [&mut old, &mut b, &mut c], 0, 5 * S, all);
+        assert_eq!((b.status(1, 5 * S), b.lines(1, 5 * S)), (Status::Linked, &[line("Radio", 5)][..]));
+        assert_eq!((old.status(2, 5 * S), old.lines(2, 5 * S)), (Status::Linked, &[line("Voice", 8)][..]));
+        // The third PC knows why nothing comes, and sends nothing in vain.
+        assert_eq!((c.status(1, 5 * S), c.lines(1, 5 * S)), (Status::ShowsAnother, &[][..]));
+        assert_eq!(c.link.targets(5 * S).keys().collect::<Vec<_>>(), ["id2"]);
+        assert_eq!(c.link.version_of("id1", 5 * S), Some("0.2.0"));
+        assert_eq!((b.status(3, 5 * S), c.status(2, 5 * S)), (Status::Linked, Status::Linked));
+        // Showing the other one swaps, and pulls nobody's cords.
+        old.shows = Some("id3".into());
+        run(&mut [&mut old, &mut b, &mut c], 5 * S, 7 * S, all);
+        assert_eq!((c.status(1, 7 * S), c.lines(1, 7 * S)), (Status::Linked, &[line("Radio", 5)][..]));
+        assert_eq!(b.status(1, 7 * S), Status::ShowsAnother);
+        assert!([&old, &b, &c].iter().all(|p| !p.events.iter().any(|e| matches!(e, Event::LinesPulled(..)))));
     }
 
     #[test]
@@ -635,14 +742,14 @@ mod tests {
         assert_eq!(a.link.members(), [saved(2)]);
         assert!(a.events.is_empty() && a.link.found().next().unwrap().adding);
         run(&mut [&mut a, &mut b], 0, 2 * S, all);
-        assert_eq!((a.link.status(2 * S), a.link.other_name()), (Status::Linked, Some("PC2")));
+        assert_eq!((a.status(2, 2 * S), a.link.members()[0].name.as_str()), (Status::Linked, "PC2"));
 
         // b gets another address and says so.
         b.n = 7;
         let d = b.link.beacon(false, false).encode();
         a.receive(&d, addr(7), 3 * S);
         run(&mut [&mut a, &mut b], 6 * S, 9 * S, all);
-        assert_eq!(a.link.status(9 * S), Status::Linked);
+        assert_eq!(a.status(2, 9 * S), Status::Linked);
         assert_eq!(a.link.members()[0].address, Some(addr(7)));
 
         for i in 0..1000 {

@@ -1,6 +1,6 @@
 //! Everything the app remembers, kept in `shackpatch.json` next to the program.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -26,12 +26,33 @@ fn with_side(name: &str, side: &str) -> String {
     }
 }
 
+/// How a `Source` or `Dest` is written in the settings. Before version 0.3 there was one other PC,
+/// so `pc` was missing; the rest is the same, so that 0.2 can still read the cords.
+#[derive(Serialize, Deserialize)]
+struct Jack {
+    kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pc: Option<String>,
+}
+
+impl Jack {
+    fn new(kind: &str, name: Option<String>, pc: Option<String>) -> Jack {
+        Jack { kind: kind.into(), name, pc }
+    }
+
+    fn name(self) -> Result<String, String> {
+        self.name.ok_or(format!("a {} without a name", self.kind))
+    }
+}
+
 /// Something audio comes from. Devices are remembered by their Windows name.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "name", rename_all = "lowercase")]
+#[serde(try_from = "Jack", into = "Jack")]
 pub enum Source {
-    /// A line from the other PC, by the label it gave.
-    Line(String),
+    /// A line from another PC: the id of that PC, and the label it gave the line.
+    Line(String, String),
     Capture(String),
     /// One channel of an input device that the user split in two.
     Left(String),
@@ -41,11 +62,41 @@ pub enum Source {
     Tone,
 }
 
+impl From<Source> for Jack {
+    fn from(s: Source) -> Jack {
+        match s {
+            Source::Line(pc, n) => Jack::new("line", Some(n), Some(pc)),
+            Source::Capture(n) => Jack::new("capture", Some(n), None),
+            Source::Left(n) => Jack::new("left", Some(n), None),
+            Source::Right(n) => Jack::new("right", Some(n), None),
+            Source::Loopback(n) => Jack::new("loopback", Some(n), None),
+            Source::Tone => Jack::new("tone", None, None),
+        }
+    }
+}
+
+impl TryFrom<Jack> for Source {
+    type Error = String;
+
+    fn try_from(mut j: Jack) -> Result<Source, String> {
+        let pc = j.pc.take().unwrap_or_default();
+        Ok(match j.kind.as_str() {
+            "line" => Source::Line(pc, j.name()?),
+            "capture" => Source::Capture(j.name()?),
+            "left" => Source::Left(j.name()?),
+            "right" => Source::Right(j.name()?),
+            "loopback" => Source::Loopback(j.name()?),
+            "tone" => Source::Tone,
+            k => return Err(format!("no source is called {k}")),
+        })
+    }
+}
+
 impl Source {
-    /// Name on this PC, and the label the other PC sees.
+    /// Name on this PC, and the label other PCs see.
     pub fn label(&self) -> String {
         match self {
-            Source::Line(n) | Source::Capture(n) => n.clone(),
+            Source::Line(_, n) | Source::Capture(n) => n.clone(),
             Source::Left(n) => with_side(n, "left"),
             Source::Right(n) => with_side(n, "right"),
             Source::Loopback(n) => format!("Sound on {n}"),
@@ -57,7 +108,10 @@ impl Source {
     pub fn from_key(key: &str) -> Option<Source> {
         let (kind, n) = key.split_once(':').unwrap_or((key, ""));
         Some(match kind {
-            "line" => Source::Line(n.into()),
+            "line" => {
+                let (pc, label) = n.split_once(':').unwrap_or(("", n));
+                Source::Line(pc.into(), label.into())
+            }
             "in" => Source::Capture(n.into()),
             "left" => Source::Left(n.into()),
             "right" => Source::Right(n.into()),
@@ -70,7 +124,7 @@ impl Source {
     /// Where its `DeviceSettings` are kept.
     pub fn key(&self) -> String {
         match self {
-            Source::Line(n) => format!("line:{n}"),
+            Source::Line(pc, n) => format!("line:{pc}:{n}"),
             Source::Capture(n) => format!("in:{n}"),
             Source::Left(n) => format!("left:{n}"),
             Source::Right(n) => format!("right:{n}"),
@@ -82,19 +136,44 @@ impl Source {
 
 /// Something audio goes to.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "name", rename_all = "lowercase")]
+#[serde(try_from = "Jack", into = "Jack")]
 pub enum Dest {
-    Peer,
+    /// Another PC, by its id. An empty id is whichever PC joins the station first.
+    Pc(String),
     Playback(String),
     /// Discards the audio. Only offered when `test.silent_destination` is set.
     Silent,
+}
+
+impl From<Dest> for Jack {
+    fn from(d: Dest) -> Jack {
+        match d {
+            Dest::Pc(pc) => Jack::new("peer", None, Some(pc)),
+            Dest::Playback(n) => Jack::new("playback", Some(n), None),
+            Dest::Silent => Jack::new("silent", None, None),
+        }
+    }
+}
+
+impl TryFrom<Jack> for Dest {
+    type Error = String;
+
+    fn try_from(mut j: Jack) -> Result<Dest, String> {
+        let pc = j.pc.take().unwrap_or_default();
+        Ok(match j.kind.as_str() {
+            "peer" => Dest::Pc(pc),
+            "playback" => Dest::Playback(j.name()?),
+            "silent" => Dest::Silent,
+            k => return Err(format!("no destination is called {k}")),
+        })
+    }
 }
 
 impl Dest {
     /// Where its `DeviceSettings` are kept.
     pub fn key(&self) -> String {
         match self {
-            Dest::Peer => "peer".into(),
+            Dest::Pc(id) => format!("pc:{id}"),
             Dest::Playback(n) => format!("out:{n}"),
             Dest::Silent => "silent".into(),
         }
@@ -102,7 +181,7 @@ impl Dest {
 
     pub fn device_name(&self) -> String {
         match self {
-            Dest::Peer => "The other PC".into(),
+            Dest::Pc(_) => "Another PC".into(),
             Dest::Playback(n) => n.clone(),
             Dest::Silent => "Silent test output".into(),
         }
@@ -113,6 +192,16 @@ impl Dest {
 pub struct Patch {
     pub from: Source,
     pub to: Dest,
+}
+
+impl Patch {
+    /// The other PC this cord has to do with, if any.
+    pub fn pc(&self) -> Option<&String> {
+        match (&self.from, &self.to) {
+            (_, Dest::Pc(id)) | (Source::Line(id, _), _) => Some(id),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,10 +220,11 @@ pub struct SourceSettings {
     pub gain_db: f32,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// The one other PC of versions before 0.3.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct SavedPeer {
-    pub id: Option<String>,
-    pub name: Option<String>,
+    id: Option<String>,
+    name: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -149,7 +239,7 @@ pub struct SavedStation {
     pub new_key_by: Option<String>,
 }
 
-/// What the user decided about one device, or about one line from the other PC.
+/// What the user decided about one device, or about one line from another PC.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DeviceSettings {
@@ -274,8 +364,18 @@ pub struct Config {
     pub name: Option<String>,
     /// Random; tells PCs apart even when they have the same name.
     pub id: String,
-    /// The PC on the board. Without a station, this is left over from a version without pairing.
-    pub peer: Option<SavedPeer>,
+    /// Only read, to move the cords over.
+    #[serde(skip_serializing)]
+    peer: Option<SavedPeer>,
+    /// Names of other PCs by id, so that cords to a PC that is not in the station now can still say
+    /// which one they wait for.
+    pub pcs: BTreeMap<String, String>,
+    /// The other PC of a version without pairing, until this PC is in a station.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unpaired: Option<String>,
+    /// Ids of the PCs whose part of the strip is folded.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub folded: BTreeSet<String>,
     /// The station this PC is a member of.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub station: Option<SavedStation>,
@@ -316,6 +416,9 @@ impl Default for Config {
             name: None,
             id: format!("{:016x}", random()),
             peer: None,
+            pcs: BTreeMap::new(),
+            unpaired: None,
+            folded: BTreeSet::new(),
             station: None,
             port: DEFAULT_PORT,
             buffer_ms: 40,
@@ -352,6 +455,51 @@ impl Config {
     /// copied to the second PC along with the program.
     pub fn network_id(&self) -> String {
         format!("{}-{}", self.id, computer_name())
+    }
+
+    /// Points everything that has to do with one PC to another: cords, names and colours.
+    fn repoint(&mut self, old: impl Fn(&str) -> bool, new: &str) {
+        for b in &mut self.boards {
+            let mut kept: Vec<Patch> = vec![];
+            for mut p in b.patches.drain(..) {
+                if let Source::Line(pc, _) = &mut p.from
+                    && old(pc)
+                {
+                    *pc = new.into();
+                }
+                if let Dest::Pc(pc) = &mut p.to
+                    && old(pc)
+                {
+                    *pc = new.into();
+                }
+                if !kept.contains(&p) {
+                    kept.push(p);
+                }
+            }
+            b.patches = kept;
+        }
+        for (key, d) in std::mem::take(&mut self.devices) {
+            let key = match Source::from_key(&key) {
+                Some(Source::Line(pc, l)) if old(&pc) => Source::Line(new.into(), l).key(),
+                _ => key,
+            };
+            self.devices.entry(key).or_insert(d);
+        }
+    }
+
+    /// Takes over the names of the members. Cords that wait for whichever PC comes go to the
+    /// first one. Names of PCs that nothing here has to do with any more are forgotten.
+    pub fn know(&mut self, members: &[SavedMember]) {
+        if let Some(first) = members.first() {
+            self.repoint(str::is_empty, &first.id);
+        }
+        for m in members {
+            self.pcs.insert(m.id.clone(), m.name.clone());
+        }
+        let used: BTreeSet<&String> = self.boards.iter().flat_map(|b| &b.patches).filter_map(Patch::pc).collect();
+        let current = |id: &String| used.contains(id) || members.iter().any(|m| m.id == *id);
+        self.pcs.retain(|id, _| current(id));
+        self.folded.retain(current);
     }
 
     pub fn settings_for(&self, source: &Source) -> SourceSettings {
@@ -413,7 +561,7 @@ impl Config {
     }
 
     /// Gives a source that is about to get a cord its own colour. `taken` are colours of lines
-    /// from the other PC.
+    /// from other PCs.
     pub fn give_color(&mut self, s: &Source, taken: &[u8]) {
         if self.color(s).is_some() {
             return;
@@ -439,13 +587,18 @@ impl Config {
                 c.test.take_if(|_| !test);
                 c.buffer_ms = c.buffer_ms.clamp(10, 500);
                 c.port = c.port.max(1024);
-                if !listen_on.unwrap_or(c.listen_on).is_loopback() {
-                    c.forget_self();
-                }
+                // An older program cannot use all of the newer form, so keep it a copy to go back to.
                 if !text.contains("\"boards\"") {
-                    // The older program cannot read boards, so keep it a copy to go back to.
                     let _ = std::fs::write(path.with_extension("before-boards.json"), &text);
                     c.boards = vec![SavedBoard { name: FIRST_BOARD.into(), patches: std::mem::take(&mut c.patches) }];
+                } else if text.contains("\"peer\":") {
+                    let _ = std::fs::write(path.with_extension("before-0.3.json"), &text);
+                }
+                if text.contains("\"peer\":") {
+                    c.move_to_several_pcs();
+                }
+                if !listen_on.unwrap_or(c.listen_on).is_loopback() {
+                    c.forget_self();
                 }
                 c.tidy_boards();
                 (c, None)
@@ -462,26 +615,47 @@ impl Config {
         }
     }
 
+    /// Before 0.3 there was one other PC, "the peer", and cords did not say which it was.
+    fn move_to_several_pcs(&mut self) {
+        for (key, d) in std::mem::take(&mut self.devices) {
+            let key = key.strip_prefix("line:").map_or(key.clone(), |l| Source::Line(String::new(), l.into()).key());
+            self.devices.insert(key, d);
+        }
+        if self.station.is_none() {
+            self.unpaired = self.peer.as_ref().map(|p| p.name.clone().unwrap_or_else(|| "the other PC".into()));
+        }
+        let (id, name) = self.peer.take().map_or((None, None), |p| (p.id, p.name));
+        let members = self.station.as_ref().map_or(vec![], |s| s.members.clone());
+        let id = id.or_else(|| members.first().map(|m| m.id.clone())).unwrap_or_default();
+        self.repoint(str::is_empty, &id);
+        self.pcs.extend(name.map(|n| (id, n)));
+        // Also forgets the name again if no cord needs it. Without a station nobody is known yet,
+        // but the name helps to pair the same two PCs.
+        if self.station.is_some() {
+            self.know(&members);
+        }
+    }
+
     /// Makes sure there is a board in use, and that every cord has a colour.
     fn tidy_boards(&mut self) {
         if self.boards.is_empty() {
             self.boards = Config::default().boards;
         }
         self.board = self.board.min(self.boards.len() - 1);
+        // The window refuses to pass a line on, but the file may have been edited.
+        self.boards.iter_mut().for_each(|b| b.patches.retain(|p| !matches!((&p.from, &p.to), (Source::Line(..), Dest::Pc(_)))));
         for p in self.patches().clone() {
-            if !matches!(p.from, Source::Line(_)) {
+            if !matches!(p.from, Source::Line(..)) {
                 self.give_color(&p.from, &[]);
             }
         }
     }
 
-    /// A settings file copied along to the other PC names that very PC as the other one.
+    /// A settings file copied along to another PC names that very PC as another one.
     fn forget_self(&mut self) {
         let suffix = format!("-{}", computer_name());
-        let is_self = |p: &SavedPeer| p.id.as_ref().is_some_and(|id| id.ends_with(&suffix));
-        if self.peer.as_ref().is_some_and(is_self) {
-            self.peer = None;
-        }
+        self.repoint(|id| id.ends_with(&suffix), "");
+        self.pcs.retain(|id, _| !id.ends_with(&suffix));
         if let Some(s) = &mut self.station {
             s.members.retain(|m| !m.id.ends_with(&suffix));
         }
@@ -501,13 +675,15 @@ mod tests {
 
     #[test]
     fn settings_copied_to_the_other_pc_do_not_link_it_to_itself() {
-        let peer = |id: String| SavedPeer { id: Some(id), name: None };
-        let mut c = Config { peer: Some(peer(format!("x-{}", computer_name()))), ..Config::default() };
+        let mut c = Config::default();
+        let me = format!("x-{}", computer_name());
+        for id in [me.as_str(), "x-ELSEWHERE"] {
+            c.pcs.insert(id.into(), "PC".into());
+            c.patches_mut().push(Patch { from: Source::Tone, to: Dest::Pc(id.into()) });
+        }
         c.forget_self();
-        assert_eq!(c.peer, None);
-        c.peer = Some(peer("x-ELSEWHERE".into()));
-        c.forget_self();
-        assert!(c.peer.is_some());
+        assert_eq!(c.pcs.keys().collect::<Vec<_>>(), ["x-ELSEWHERE"]);
+        assert_eq!(c.patches().iter().map(|p| p.pc().unwrap().as_str()).collect::<Vec<_>>(), ["", "x-ELSEWHERE"]);
     }
 
     #[test]
@@ -527,8 +703,12 @@ mod tests {
     #[test]
     fn survives_a_round_trip_and_older_files() {
         let mut c = Config::default();
-        c.patches_mut().push(Patch { from: Source::Capture("Mic".into()), to: Dest::Peer });
+        c.patches_mut().push(Patch { from: Source::Capture("Mic".into()), to: Dest::Pc("b".into()) });
         c.patches_mut().push(Patch { from: Source::Tone, to: Dest::Playback("Speakers".into()) });
+        c.patches_mut().push(Patch { from: Source::Line("b".into(), "Voice: 2".into()), to: Dest::Silent });
+        for s in [Source::Line("b".into(), "Voice: 2".into()), Source::Tone, Source::Left("Mic".into())] {
+            assert_eq!(Source::from_key(&s.key()), Some(s));
+        }
         c.sources.insert("Mic".into(), SourceSettings { channel: Channel::Left, gain_db: 3.0 });
         let text = serde_json::to_string(&c).unwrap();
         assert_eq!(serde_json::from_str::<Config>(&text).unwrap(), c);
@@ -552,14 +732,89 @@ mod tests {
         assert_eq!(note, None);
         assert_eq!((c.boards.len(), c.boards[0].name.as_str(), c.patches().len()), (1, "Default", 2));
         assert_eq!(c.settings_for(&Source::Capture("Mic".into())), SourceSettings { channel: Channel::Left, gain_db: 3.0 });
-        assert_eq!((c.port, c.buffer_ms, c.peer.is_some()), (47010, 60, true));
+        assert_eq!((c.port, c.buffer_ms), (47010, 60));
         let colors = [Source::Capture("Mic".into()), Source::Tone].map(|s| c.color(&s).unwrap());
         assert_ne!(colors[0], colors[1]);
+        assert_eq!((c.patches()[0].to.clone(), c.unpaired.as_deref()), (Dest::Pc("x".into()), Some("SHACK")));
         // A second start reads the new form and leaves the copy of the old one alone.
         c.save(&path).unwrap();
         assert_eq!(Config::load(&path, None, true).0, c);
         assert_eq!(std::fs::read_to_string(dir.join("s.before-boards.json")).unwrap(), old);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A settings file as version 0.2.0 writes it.
+    fn of_0_2(peer: &str, members: &str) -> String {
+        format!(r#"{{"name":null,"id":"ab","peer":{peer},"station":{{"name":"PI4XYZ","key":"00","members":[{members}]}},
+            "port":47000,"buffer_ms":40,"look":"windows","chosen":true,
+            "boards":[{{"name":"Default","patches":[
+                {{"from":{{"kind":"capture","name":"Mic"}},"to":{{"kind":"peer"}}}},
+                {{"from":{{"kind":"line","name":"Line: 1"}},"to":{{"kind":"playback","name":"Speakers"}}}}]}},
+              {{"name":"FT8","patches":[{{"from":{{"kind":"tone"}},"to":{{"kind":"peer"}}}}]}}],
+            "board":1,"sources":{{}},
+            "devices":{{"line:Line: 1":{{"alias":"Radio","color":2}},"in:Mic":{{"alias":"Voice","pinned":true}},
+                      "out:Speakers":{{"transmit":true}}}},
+            "updates":{{"check":true}}}}"#)
+    }
+
+    fn load(text: &str) -> (Config, String) {
+        let dir = std::env::temp_dir().join(format!("shackpatch-test-{:x}", random()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("s.json"), text).unwrap();
+        let (c, note) = Config::load(&dir.join("s.json"), None, false);
+        assert_eq!(note, None);
+        c.save(&dir.join("s.json")).unwrap();
+        assert_eq!(Config::load(&dir.join("s.json"), None, false).0, c);
+        let kept = std::fs::read_to_string(dir.join("s.before-0.3.json")).unwrap_or_default();
+        std::fs::remove_dir_all(dir).unwrap();
+        (c, kept)
+    }
+
+    #[test]
+    fn settings_of_0_2_move_over_to_the_pc_that_was_on_the_board() {
+        let (b, d) = (r#"{"id":"b-B","name":"B","address":"10.0.0.2:47000"}"#, r#"{"id":"d-D","name":"D"}"#);
+        let old = of_0_2(r#"{"id":"d-D","name":"D"}"#, &format!("{b},{d}"));
+        let (c, kept) = load(&old);
+        assert_eq!(kept, old);
+        let line = Source::Line("d-D".into(), "Line: 1".into());
+        assert_eq!((c.board, c.boards[1].name.as_str()), (1, "FT8"));
+        assert_eq!(c.boards[0].patches, [
+            Patch { from: Source::Capture("Mic".into()), to: Dest::Pc("d-D".into()) },
+            Patch { from: line.clone(), to: Dest::Playback("Speakers".into()) },
+        ]);
+        assert_eq!(c.boards[1].patches, [Patch { from: Source::Tone, to: Dest::Pc("d-D".into()) }]);
+        assert_eq!((c.title(&line), c.color(&line)), ("Radio".into(), Some(2)));
+        assert_eq!((c.title(&Source::Capture("Mic".into())), c.device("in:Mic").pinned), ("Voice".into(), true));
+        assert!(c.is_transmitter(&Dest::Playback("Speakers".into())) && c.unpaired.is_none());
+        assert_eq!(c.pcs.len(), 2);
+
+        // Nobody on the board: the cords wait for whoever comes first.
+        let mut c = load(&of_0_2("null", "")).0;
+        assert_eq!(c.boards[1].patches[0].to, Dest::Pc(String::new()));
+        c.know(&[SavedMember { id: "b-B".into(), name: "B".into(), address: None }]);
+        assert_eq!(c.boards[1].patches[0].to, Dest::Pc("b-B".into()));
+        assert_eq!(c.title(&Source::Line("b-B".into(), "Line: 1".into())), "Radio");
+        // B leaves, D comes: the cords stay with B, and so does its name.
+        c.know(&[SavedMember { id: "d-D".into(), name: "D".into(), address: None }]);
+        assert_eq!((c.boards[1].patches[0].to.clone(), c.pcs["b-B"].as_str()), (Dest::Pc("b-B".into()), "B"));
+        c.boards.iter_mut().for_each(|b| b.patches.clear());
+        c.know(&[]);
+        assert!(c.pcs.is_empty());
+    }
+
+    #[test]
+    fn version_0_2_can_still_read_the_cords() {
+        #[derive(Debug, PartialEq, Deserialize)]
+        #[serde(tag = "kind", content = "name", rename_all = "lowercase")]
+        enum Old {
+            Peer,
+            Line(String),
+            Capture(String),
+        }
+        let old = |j: String| serde_json::from_str::<Old>(&j).unwrap();
+        assert_eq!(old(serde_json::to_string(&Dest::Pc("b".into())).unwrap()), Old::Peer);
+        assert_eq!(old(serde_json::to_string(&Source::Line("b".into(), "Mic".into())).unwrap()), Old::Line("Mic".into()));
+        assert_eq!(old(serde_json::to_string(&Source::Capture("Mic".into())).unwrap()), Old::Capture("Mic".into()));
     }
 
     #[test]
