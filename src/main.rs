@@ -67,7 +67,7 @@ pub struct SendArgs {
     /// Where `recv` listens, for example 127.0.0.1:47000.
     #[arg(long)]
     pub to: String,
-    /// Capture device (index or part of its name), loopback:<playback device>, or tone:<Hz>.
+    /// Capture device (index or part of its name), loopback:<playback device>, program:<name>, or tone:<Hz>.
     #[arg(long)]
     pub source: Source,
     /// Audio per packet, 1 to 14 ms.
@@ -113,6 +113,7 @@ fn buffer_ms(s: &str) -> Result<f64, String> {
 pub enum Source {
     Capture(String),
     Loopback(String),
+    Program(String),
     Tone(f64),
 }
 
@@ -124,6 +125,9 @@ impl FromStr for Source {
                 Ok(v) if v > 0.0 && v < 24_000.0 => Ok(Source::Tone(v)),
                 _ => Err("tone must be between 0 and 24000 Hz".into()),
             };
+        }
+        if let Some(name) = s.strip_prefix("program:") {
+            return Ok(Source::Program(name.into()));
         }
         Ok(match s.strip_prefix("loopback:") {
             Some(d) => Source::Loopback(d.into()),

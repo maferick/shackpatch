@@ -28,6 +28,7 @@ sound between them over your home network.
   arm it.
 - **Save a board per activity**, for example one for FT8 and one for voice. Make it a board for the
   whole station, and one click on any PC puts all of them in the right setup.
+- **Take the sound of one program**, such as WSJT-X, without a virtual cable and without the pings of Windows.
 - **See what your virtual cables are doing**, and which name to pick in the other program.
 - **Hear about new versions**, and update with one click. You can turn that off.
 
@@ -36,8 +37,9 @@ The same small program runs on every PC. There is nothing to install.
 ## What you need
 
 - Two to six PCs with Windows 11, on the same home network. A network cable works better than Wi-Fi.
-- A **virtual cable** such as VB-CABLE, but only if a program like WSJT-X has to hear or make the
-  sound. [Virtual cables](docs/virtual-cables.md) explains which end goes where.
+- One **virtual cable**, but only if a program like WSJT-X has to hear the sound. The first VB-CABLE is
+  free. For the sound a program makes you need none. [Programs and virtual cables](docs/virtual-cables.md)
+  explains it.
 
 ## Start in five steps
 
@@ -74,7 +76,7 @@ This is an early version. Read this before you connect a transmitter.
 ## More to read
 
 - [Getting started](docs/getting-started.md)
-- [Virtual cables](docs/virtual-cables.md)
+- [Programs and virtual cables](docs/virtual-cables.md)
 - [The transmitter switch](docs/transmitter.md)
 - [Settings, and what to do when something does not work](docs/settings-and-problems.md)
 - [Security](docs/security.md)

@@ -10,7 +10,17 @@ use shackpatch::wire::Age;
 use super::Snapshot;
 use super::cables::listed;
 use crate::app::board::{PcView, State, Why};
-use crate::app::config::{Dest, Patch, Source, split_name};
+use crate::app::cables::is_cable_driver;
+use crate::app::config::{Dest, Patch, Source, program_in, program_input, split_name};
+
+/// Whether sound goes through a virtual cable. Real devices and lines have no mark, so that these
+/// two stand out.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Tag {
+    Cable,
+    /// The sound of one program, which needs no cable.
+    Program,
+}
 
 /// One row with a jack.
 #[derive(Clone)]
@@ -19,6 +29,7 @@ pub struct Row<T> {
     pub title: String,
     pub subtitle: String,
     pub icon: &'static str,
+    pub tag: Option<Tag>,
     pub present: bool,
     pub pinned: bool,
     /// The subtitle tells of a problem.
@@ -95,6 +106,15 @@ impl Snapshot {
         self.config.patches().iter().any(|p| p.to == *d)
     }
 
+    /// The cable check knows for certain; the name helps when the cable is not there now.
+    fn input_tag(&self, s: &Source, windows: &str) -> Option<Tag> {
+        if s.program().is_some() {
+            Some(Tag::Program)
+        } else {
+            (self.cables.out_of(s).is_some() || is_cable_driver(windows)).then_some(Tag::Cable)
+        }
+    }
+
     fn input(&self, s: Source, windows: &str, side: &str, icon: &'static str, present: bool) -> Row<Source> {
         let set = self.config.device(&s.key());
         // An unnamed half shows the name the device was given.
@@ -106,7 +126,9 @@ impl Snapshot {
         if !present {
             subtitle = "Unplugged".into();
         }
-        Row { what: s, title, subtitle, icon, present, pinned: set.pinned, warn: false }
+        let tag = self.input_tag(&s, windows);
+        let icon = if tag == Some(Tag::Cable) { icon::PLUGS } else { icon };
+        Row { what: s, title, subtitle, icon, tag, present, pinned: set.pinned, warn: false }
     }
 
     /// Everything on the input side. While the user is still choosing, all devices are shown.
@@ -120,7 +142,7 @@ impl Snapshot {
             .map(|p| p.from.clone())
             .chain(c.devices.iter().filter(|(_, d)| d.pinned).filter_map(|(k, _)| Source::from_key(k)))
             .filter_map(|s| match s {
-                Source::Capture(n) | Source::Left(n) | Source::Right(n) => Some(n),
+                Source::Capture(n) | Source::Left(n) | Source::Right(n) => Some(n).filter(|n| program_in(n).is_none()),
                 _ => None,
             })
             .collect();
@@ -129,20 +151,46 @@ impl Snapshot {
         let mut rows = vec![];
         for n in &names {
             let (there, icon) = (self.captures.contains(n), input_icon(n));
-            let whole = Source::Capture(n.clone());
-            if c.device(&whole.key()).split {
-                rows.push(self.input(Source::Left(n.clone()), n, "left", icon, there));
-                rows.push(self.input(Source::Right(n.clone()), n, "right", icon, there));
-            } else {
-                rows.push(self.input(whole, n, "", icon, there));
-            }
+            rows.extend(self.whole_or_split(n, icon, there));
         }
         rows.iter_mut().for_each(|r| self.input_line(r));
         rows.retain(|r| r.present || r.pinned || self.has_cord(&r.what));
         let (mut shown, more): (Vec<_>, Vec<_>) =
             rows.into_iter().partition(|r| !c.chosen || r.pinned || self.has_cord(&r.what));
-        shown.extend(self.sounds().into_iter().filter(|r| r.pinned || self.has_cord(&r.what)));
+        shown.extend(self.programs().into_iter().chain(self.sounds()).filter(|r| r.pinned || self.has_cord(&r.what)));
         Side { shown, more }
+    }
+
+    fn whole_or_split(&self, n: &str, icon: &'static str, there: bool) -> Vec<Row<Source>> {
+        let whole = Source::Capture(n.into());
+        if self.config.device(&whole.key()).split {
+            let halves = [(Source::Left(n.into()), "left"), (Source::Right(n.into()), "right")];
+            halves.into_iter().map(|(s, side)| self.input(s, n, side, icon, there)).collect()
+        } else {
+            vec![self.input(whole, n, "", icon, there)]
+        }
+    }
+
+    /// The programs that run now, and those with a cord or a pin.
+    pub fn programs(&self) -> Vec<Row<Source>> {
+        let mut names = self.config.programs();
+        names.extend(self.cables.programs.iter().map(|p| p.name.clone()));
+        let mut rows = vec![];
+        for n in names {
+            let runs = self.talker(&n);
+            for mut r in self.whole_or_split(&program_input(&n), icon::APP_WINDOW, runs.is_some()) {
+                (r.subtitle, r.warn) = match runs {
+                    None if self.has_cord(&r.what) => ("Waiting for it to start".into(), false),
+                    None => ("Not running".into(), false),
+                    Some(t) => self.program_line(t),
+                };
+                // On other boards it may have a cord, but here it only shows if it can be used.
+                if runs.is_some() || r.pinned || self.has_cord(&r.what) {
+                    rows.push(r);
+                }
+            }
+        }
+        rows
     }
 
     /// Computer sound and the test tone.
@@ -153,6 +201,7 @@ impl Snapshot {
             title: tone.alias.unwrap_or("Test tone".into()),
             subtitle: "Quiet 1000 Hz beep, to try a cord".into(),
             icon: icon::WAVE_SINE,
+            tag: None,
             present: true,
             pinned: tone.pinned,
             warn: false,
@@ -195,8 +244,13 @@ impl Snapshot {
                 let present = self.playbacks.contains(n);
                 let (title, subtitle) = two_lines(set.alias, n, "");
                 let subtitle = if present { subtitle } else { "Unplugged".into() };
-                let icon = if set.transmit { icon::BROADCAST } else { output_icon(n) };
-                let mut row = Row { what, title, subtitle, icon, present, pinned: set.pinned, warn: false };
+                let tag = (self.cables.leading_to(&what).is_some() || is_cable_driver(n)).then_some(Tag::Cable);
+                let icon = match tag {
+                    _ if set.transmit => icon::BROADCAST,
+                    Some(_) => icon::PLUGS,
+                    None => output_icon(n),
+                };
+                let mut row = Row { what, title, subtitle, icon, tag, present, pinned: set.pinned, warn: false };
                 self.output_line(&mut row);
                 row
             })
@@ -207,6 +261,7 @@ impl Snapshot {
                 title: "Silent test output".into(),
                 subtitle: "Discards the sound".into(),
                 icon: icon::SPEAKER_HIGH,
+                tag: None,
                 present: true,
                 pinned: true,
                 warn: false,
@@ -256,7 +311,7 @@ impl Snapshot {
                 None if elsewhere => format!("On another board of {peer}"),
                 None => format!("Waits for {peer}"),
             };
-            Row { what, title, subtitle, icon: icon::ARROW_DOWN_LEFT, present: line.is_some(), pinned: false, warn: false }
+            Row { what, title, subtitle, icon: icon::ARROW_DOWN_LEFT, tag: None, present: line.is_some(), pinned: false, warn: false }
         };
         labels.into_iter().map(row).collect()
     }
@@ -268,6 +323,7 @@ impl Snapshot {
             let (present, subtitle) = match self.patches.get(p).map(|v| &v.state) {
                 Some(State::Live) if several => (true, String::new()),
                 Some(State::Live) => (true, format!("Goes to {peer}")),
+                Some(State::Waiting(Why::ProgramClosed)) => (false, format!("Waits for {}", p.from.program().unwrap_or_default())),
                 Some(State::Waiting(Why::SourceUnplugged)) => (false, "Its input is unplugged".into()),
                 Some(State::Failed(_)) => (false, "Its input does not work".into()),
                 _ if several => (false, String::new()),
@@ -320,6 +376,10 @@ impl Snapshot {
                     Health::idle("waiting", &format!("{0} uses another board now. This cord works again when {0} switches back.", pc()))
                 }
                 Why::SourceUnplugged => Health::idle("unplugged", &format!("{} is unplugged", self.short_title(&p.from))),
+                Why::ProgramClosed => {
+                    let name = p.from.program().unwrap_or_default();
+                    Health::idle("waiting", &format!("Waiting for {name}. This cord works by itself as soon as {name} runs."))
+                }
                 Why::DestUnplugged => Health::idle("unplugged", &format!("{} is unplugged", self.dest_name(&p.to))),
                 Why::Starting => Health::idle("starting", "Starting"),
             },
@@ -343,8 +403,13 @@ impl Snapshot {
         }
         if is("waiting") > 0 {
             let waits = patches.iter().zip(&health).filter(|(_, h)| h.short == "waiting");
-            let pcs: BTreeSet<String> = waits.filter_map(|(p, _)| Some(self.pc_name(p.pc()?))).collect();
-            text += &format!(" {} waiting for {}.", is("waiting"), listed(&pcs.into_iter().collect::<Vec<_>>()));
+            let closed = |p: &Patch| self.patches.get(p).is_some_and(|v| v.state == State::Waiting(Why::ProgramClosed));
+            let whom = |p: &Patch| match p.from.program() {
+                Some(n) if closed(p) => Some(n.to_string()),
+                _ => Some(self.pc_name(p.pc()?)),
+            };
+            let names: BTreeSet<String> = waits.filter_map(|(p, _)| whom(p)).collect();
+            text += &format!(" {} waiting for {}.", is("waiting"), listed(&names.into_iter().collect::<Vec<_>>()));
         }
         if is("unplugged") > 0 {
             text += &format!(" {} waiting for a device.", is("unplugged"));

@@ -25,10 +25,11 @@ use shackpatch::stats::PlayoutStats;
 use shackpatch::twice::Twice;
 
 use super::board::{Board, PatchView, State, Why};
-use super::config::{Channel, Config, Dest, Patch, Source, SourceSettings, random};
+use super::config::{Channel, Config, Dest, Patch, Source, SourceSettings, program_input, random};
 use super::devices::{Health, Kind, find_exact, names};
 use super::input::{ChannelSwitch, Input};
 use super::net::Feed;
+use super::program::running;
 use super::recv::run_clocked;
 use super::taps::{Key, OpenInputs, Tap};
 use super::transmit::Gated;
@@ -361,7 +362,23 @@ fn twice(board: &Board, config: &Config, to: &Dest) -> bool {
     config.send_twice && matches!(to, Dest::Pc(pc) if takes(pc))
 }
 
-/// Whether the device of this source is there now.
+/// The programs that something here wants the sound of.
+fn wanted_programs(board: &Board, config: &Config) -> BTreeSet<String> {
+    let mut wanted = config.programs();
+    wanted.extend(board.watch.lock().unwrap().iter().filter_map(|s| s.program().map(String::from)));
+    wanted
+}
+
+/// Which of these run now, as input names.
+fn there(wanted: BTreeSet<String>, config: &Config) -> Vec<String> {
+    let there = match config.test.as_ref().filter(|t| t.pretending()) {
+        Some(t) => wanted.into_iter().filter(|w| t.pretend_programs.iter().any(|(p, _)| p == w)).collect(),
+        None => running(wanted),
+    };
+    there.iter().map(|p| program_input(p)).collect()
+}
+
+/// Whether the device of this source is there now. `captures` includes running programs.
 fn is_there(s: &Source, captures: &[String], playbacks: &[String]) -> bool {
     match s {
         Source::Capture(n) | Source::Left(n) | Source::Right(n) => captures.contains(n),
@@ -373,7 +390,7 @@ fn is_there(s: &Source, captures: &[String], playbacks: &[String]) -> bool {
 /// Why this patch cannot run right now, if so.
 fn blocked(patch: &Patch, board: &Board, captures: &[String], playbacks: &[String]) -> Option<Why> {
     if !is_there(&patch.from, captures, playbacks) {
-        return Some(Why::SourceUnplugged);
+        return Some(if patch.from.program().is_some() { Why::ProgramClosed } else { Why::SourceUnplugged });
     }
     match &patch.to {
         Dest::Playback(n) if !playbacks.contains(n) => Some(Why::DestUnplugged),
@@ -427,10 +444,12 @@ pub fn run(board: &Arc<Board>) {
     let mut shown = 0;
     let mut scanned: Option<Instant> = None;
     let mut last_save = Instant::now();
-    let (mut captures, mut playbacks) = (vec![], vec![]);
+    let (mut captures, mut playbacks, mut talking) = (vec![], vec![], vec![]);
+    let mut asked = BTreeSet::new();
 
     while !board.stopping() {
-        if scanned.is_none_or(|t| t.elapsed() > DEVICE_SCAN) {
+        let scan = scanned.is_none_or(|t| t.elapsed() > DEVICE_SCAN);
+        if scan {
             // If Windows cannot list devices for a moment, keep the previous list.
             captures = device_names(board, Kind::Capture).unwrap_or(captures);
             playbacks = device_names(board, Kind::Playback).unwrap_or(playbacks);
@@ -440,6 +459,13 @@ pub fn run(board: &Arc<Board>) {
             seen.playbacks.clone_from(&playbacks);
         }
         let config = board.config().clone();
+        let wanted = wanted_programs(board, &config);
+        // A new cord should not have to wait for the next look.
+        if scan || wanted != asked {
+            talking = there(wanted.clone(), &config);
+            asked = wanted;
+        }
+        let captures: Vec<String> = captures.iter().chain(&talking).cloned().collect();
         board.net.port.store(config.port, Relaxed);
         let patches = config.patches();
 

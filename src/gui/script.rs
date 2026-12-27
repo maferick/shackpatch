@@ -24,6 +24,8 @@
 //! `new for station` and `save board`. `using:<name>` is there while that board is in use.
 //! On the board: `back to station`. In the settings: `send twice`.
 //!
+//! `programs` opens and closes the list of programs. A program in it is `src:Sound from WSJT-X`.
+//!
 //! After an update, the program goes on with `<script>.after.txt`.
 
 use std::collections::{HashMap, VecDeque};

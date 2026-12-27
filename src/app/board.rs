@@ -40,6 +40,8 @@ pub enum Why {
     /// That PC has this line on a board it is not using now.
     OtherBoard,
     SourceUnplugged,
+    /// The input is the sound of a program, and that does not run.
+    ProgramClosed,
     DestUnplugged,
     Starting,
 }

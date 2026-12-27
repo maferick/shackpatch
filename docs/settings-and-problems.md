@@ -10,7 +10,7 @@ What each setting means, and the problems people run into most.
 | Look                  | Light, dark, or whatever Windows uses                                |
 | Station               | The PCs that belong together. See below                              |
 | Sound to the other PCs | Whether everything is sent twice. See below                          |
-| Cables on this PC     | The virtual cables, and what each is used for                        |
+| Cables on this PC     | The virtual cables, what each is used for, and whether you need one  |
 | Windows Firewall      | Whether other PCs can get in, with a button to allow it              |
 | Start with Windows    | Off unless you turn it on                                            |
 | New versions          | Whether to look for one every day. See below                         |
@@ -103,6 +103,11 @@ it cannot, download the new `shackpatch.exe` yourself and put it over the old on
   not name the PC that shows the code, it cannot be found. See the first point.
 - **"The station key in these settings only works for ..."**: the settings came from another PC or
   Windows user. Pair this PC again.
+- **"Waiting for WSJT-X"**: the program is closed. The cord works again when you start it.
+- **"Muted in the Windows volume mixer"**: nothing of that program arrives here either. Open the Windows volume
+  mixer and set its slider to 100.
+- **"Plays to ... by itself too"**: the program sends its sound straight to the transmitter, past the switch.
+  [Pick another output](virtual-cables.md#the-program-talks-no-cable) in the program.
 - **Sound drops out** on Wi-Fi: check that the PC that sends it has **Send everything twice** on. Then raise
   the buffer, or use a network cable. If it happens when the PC is
   very busy, close other programs.

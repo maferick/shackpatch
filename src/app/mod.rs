@@ -8,6 +8,7 @@ pub mod http;
 pub mod input;
 pub mod net;
 pub mod patching;
+pub mod program;
 pub mod recv;
 pub mod send;
 pub mod stalls;

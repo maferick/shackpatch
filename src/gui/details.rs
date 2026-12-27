@@ -53,7 +53,7 @@ impl Window {
         };
         let cable = match &open {
             Open::Input(Source::Loopback(_)) | Open::Cord(..) => false,
-            Open::Input(x) => s.cables.out_of(x).is_some(),
+            Open::Input(x) => x.program().is_some() || s.cables.out_of(x).is_some(),
             Open::Output(d) => s.cables.leading_to(d).is_some(),
         };
         // A cable has more to tell.
@@ -83,7 +83,8 @@ impl Window {
         }
     }
 
-    fn name_field(&mut self, ui: &mut Ui, key: &str, windows: &str, usual: &str) {
+    /// `what` tells what it is without that name.
+    fn name_field(&mut self, ui: &mut Ui, key: &str, what: String, usual: &str) {
         ui.label("Your name for it");
         let edit = TextEdit::singleline(&mut self.alias).id(Id::unique("alias")).hint_text(usual).char_limit(40);
         let r = ui.add(edit.desired_width(f32::INFINITY));
@@ -92,7 +93,7 @@ impl Window {
             let name = self.alias.trim().to_string();
             self.board.device(key, |d| d.alias = (!name.is_empty()).then_some(name));
         }
-        small(ui, format!("Windows calls it {windows}"));
+        small(ui, what);
     }
 
     fn pin_box(&mut self, ui: &mut Ui, s: &Snapshot, key: &str) {
@@ -117,7 +118,14 @@ impl Window {
             Source::Right(_) => format!("{whole} right"),
             _ => split_name(&windows).0,
         };
-        self.name_field(ui, &key, &windows, &usual);
+        let what = match x.program() {
+            Some(p) => format!("The sound of {p}, without a virtual cable"),
+            None => format!("Windows calls it {windows}"),
+        };
+        self.name_field(ui, &key, what, &usual);
+        if let Some(p) = x.program() {
+            self.program_details(ui, s, p);
+        }
         if let Some(c) = s.cables.out_of(x).filter(|_| !matches!(x, Source::Loopback(_))) {
             self.cable_details(ui, s, c, false);
         }
@@ -150,7 +158,11 @@ impl Window {
                 self.board.set_split(n, true);
                 self.open = None;
             }
-            small(ui, if mono { "This input has only one channel." } else { "Two rows, each with its own jack. For a radio with a receiver on each side." });
+            small(ui, match x.program() {
+                _ if mono => "This input has only one channel.",
+                Some(_) => "Two rows, each with its own jack. For a program that plays something else on each side.",
+                None => "Two rows, each with its own jack. For a radio with a receiver on each side.",
+            });
         }
         if let Source::Left(n) | Source::Right(n) = x {
             let r = ui.button("Join left and right again");
@@ -183,7 +195,7 @@ impl Window {
 
     fn output_details(&mut self, ui: &mut Ui, s: &Snapshot, d: &Dest) {
         let windows = d.device_name();
-        self.name_field(ui, &d.key(), &windows, &split_name(&windows).0);
+        self.name_field(ui, &d.key(), format!("Windows calls it {windows}"), &split_name(&windows).0);
         if let Some(c) = s.cables.leading_to(d) {
             self.cable_details(ui, s, c, true);
         }
@@ -289,7 +301,8 @@ impl Window {
                         self.mark(name, r.rect);
                         if r.clicked() {
                             self.naming = Some(n);
-                            self.for_station = shared;
+                            // A station board switches every PC, so that is asked for each time.
+                            self.for_station = false;
                             self.board_name = if n == Naming::Rename { current.name.clone() } else { String::new() };
                         }
                     }

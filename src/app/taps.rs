@@ -18,6 +18,7 @@ use shackpatch::resample::Resampler;
 use super::config::{PretendInput, Source, TestSettings};
 use super::devices::{Health, Kind, find_exact};
 use super::patching::{FRAME, Peak};
+use super::program::Program;
 use super::stalls::Stalls;
 use super::{now_ns, use_audio_priority};
 
@@ -26,19 +27,30 @@ pub type Pair = [f32; 2];
 
 const RETRY: Duration = Duration::from_secs(2);
 
-/// A device, and whether it is captured by listening in on what it plays.
+/// What kind of thing is captured.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum How {
+    Device,
+    /// A playback device: whatever it plays.
+    Loopback,
+    Program,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Key {
     name: String,
-    loopback: bool,
+    how: How,
 }
 
 impl Key {
     /// None for sources that are not sound devices.
     pub fn of(s: &Source) -> Option<Key> {
+        if let Some(p) = s.program() {
+            return Some(Key { name: p.into(), how: How::Program });
+        }
         match s {
-            Source::Capture(n) | Source::Left(n) | Source::Right(n) => Some(Key { name: n.clone(), loopback: false }),
-            Source::Loopback(n) => Some(Key { name: n.clone(), loopback: true }),
+            Source::Capture(n) | Source::Left(n) | Source::Right(n) => Some(Key { name: n.clone(), how: How::Device }),
+            Source::Loopback(n) => Some(Key { name: n.clone(), how: How::Loopback }),
             Source::Line(..) | Source::Tone => None,
         }
     }
@@ -134,6 +146,7 @@ enum Origin {
         dropped: Arc<AtomicU64>,
         _streams: Vec<cpal::Stream>,
     },
+    Program(Program),
     /// A made-up device for tests: a tone on each side that swells and fades.
     Pretend { hz: [f64; 2], volume: f32, swing_db: f32, start_ns: u64, made: u64 },
 }
@@ -142,20 +155,26 @@ impl Origin {
     /// Also returns the number of channels.
     fn open(key: &Key, test: Option<&TestSettings>) -> Result<(Origin, u16)> {
         if let Some(t) = test.filter(|t| t.pretending()) {
-            let silent = PretendInput { level_db: -120.0, ..PretendInput::default() };
-            let p = t.pretend_inputs.iter().find(|p| p.name == key.name && !key.loopback).unwrap_or(&silent);
+            let mut other = PretendInput { level_db: -120.0, ..PretendInput::default() };
+            if key.how == How::Program && t.pretend_programs.iter().any(|(p, d)| *p == key.name && t.pretend_outputs.contains(d)) {
+                other = PretendInput { level_db: -18.0, hz: 1500.0, ..other };
+            }
+            let p = t.pretend_inputs.iter().find(|p| p.name == key.name && key.how == How::Device).unwrap_or(&other);
             let hz = [p.hz, p.right_hz.unwrap_or(p.hz)];
             let volume = 10f32.powf(p.level_db / 20.0);
             let channels = 1 + p.right_hz.is_some() as u16;
             return Ok((Origin::Pretend { hz, volume, swing_db: p.swing_db, start_ns: now_ns(), made: 0 }, channels));
         }
-        let endpoint = find_exact(if key.loopback { Kind::Playback } else { Kind::Capture }, &key.name)?;
+        if key.how == How::Program {
+            return Ok((Origin::Program(Program::open(&key.name, now_ns())?), 2));
+        }
+        let endpoint = find_exact(if key.how == How::Loopback { Kind::Playback } else { Kind::Capture }, &key.name)?;
         let rate = endpoint.rate();
         let health = Arc::new(Health::default());
         let dropped = Arc::new(AtomicU64::new(0));
         let (mut tx, samples) = RingBuffer::new(rate as usize);
         let mut streams = vec![];
-        if key.loopback {
+        if key.how == How::Loopback {
             streams.push(endpoint.keep_awake(health.clone())?);
         }
         let lost = dropped.clone();
@@ -171,6 +190,7 @@ impl Origin {
 
     fn next(&mut self, now: u64) -> Option<Pair> {
         match self {
+            Origin::Program(p) => p.next(now),
             Origin::Device { samples, resamplers: None, .. } => samples.pop().ok(),
             Origin::Device { samples, resamplers: Some([l, r]), .. } => {
                 if samples.slots() < l.needed() {
@@ -199,8 +219,9 @@ impl Origin {
         }
     }
 
-    fn check(&self) -> Result<()> {
+    fn check(&mut self) -> Result<()> {
         match self {
+            Origin::Program(p) => p.check(),
             Origin::Device { health, .. } => health.check(),
             Origin::Pretend { .. } => Ok(()),
         }
@@ -208,6 +229,7 @@ impl Origin {
 
     fn losses(&self) -> u64 {
         match self {
+            Origin::Program(p) => p.glitches,
             Origin::Device { health, dropped, .. } => health.glitches.load(Relaxed) + dropped.load(Relaxed),
             Origin::Pretend { .. } => 0,
         }
@@ -305,7 +327,7 @@ impl OpenInputs {
     /// Input devices found to have only one channel.
     pub fn mono(&self) -> impl Iterator<Item = &String> {
         let one = |s: &OpenInput| s.0.channels.load(Relaxed) == 1;
-        self.on.iter().filter(move |(k, s)| !k.loopback && one(s)).map(|(k, _)| &k.name)
+        self.on.iter().filter(move |(k, s)| k.how == How::Device && one(s)).map(|(k, _)| &k.name)
     }
 }
 

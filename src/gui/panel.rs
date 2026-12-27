@@ -13,7 +13,8 @@ use shackpatch::link::Status;
 use shackpatch::wire::Age;
 
 use super::details::Open;
-use super::rows::{Mood, Outgoing, Row};
+use super::cables::TOO_OLD;
+use super::rows::{Mood, Outgoing, Row, Tag};
 use super::station::Card;
 use super::theme::*;
 use super::{Snapshot, Window};
@@ -80,6 +81,7 @@ struct Look<'a> {
     title: &'a str,
     subtitle: &'a str,
     icon: &'a str,
+    tag: Option<Tag>,
     /// The subtitle tells of a problem.
     warn: bool,
     present: bool,
@@ -166,7 +168,19 @@ impl Look<'_> {
         let title_color = if self.present { c.ink } else { c.muted };
         let second_color = if self.warn { c.warn_text } else { c.muted };
         let slim = self.rect.height() < 40.0;
-        let a = fitted(ui, self.title, strong(15.0), title_color, width);
+        // The mark comes first: a name may be cut off, but not what kind of thing it is.
+        let mark = self.tag.map(|t| {
+            let full = fitted(ui, self.title, strong(15.0), title_color, f32::INFINITY).size().x;
+            let long = tag_text(ui, t, true, c);
+            if full + long.size().x + TAG_EXTRA <= width { (t, long) } else { (t, tag_text(ui, t, false, c)) }
+        });
+        let mark_width = mark.as_ref().map_or(0.0, |(_, g)| g.size().x + TAG_EXTRA);
+        let mut a = fitted(ui, self.title, strong(15.0), title_color, width - mark_width);
+        // Better "WSJT-X" than "Sound fr...": the mark already says that it is a program.
+        if let (true, Some(program)) = (a.elided && self.tag == Some(Tag::Program), self.title.strip_prefix("Sound from ")) {
+            a = fitted(ui, program, strong(15.0), title_color, width - mark_width);
+        }
+        let a_width = a.size().x;
         let rest = if slim { width - a.size().x - 10.0 } else { width };
         let b = fitted(ui, self.subtitle, body(13.0), second_color, rest);
         let cut = a.elided || b.elided;
@@ -181,6 +195,9 @@ impl Look<'_> {
             let second = top + a.size().y;
             p.galley(pos2(left, top), a, title_color);
             p.galley(pos2(left, second), b, second_color);
+            if let Some((tag, g)) = mark {
+                draw_tag(ui, pos2(left + a_width + 8.0, (top + second) / 2.0), tag, g, c);
+            }
         }
 
         let at = self.jack();
@@ -227,6 +244,28 @@ fn transmit_switch(w: &mut Window, ui: &Ui, rect: Rect, name: &str, armed: bool,
     };
     let r = r.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(hint);
     r.clicked() && (armed || possible)
+}
+
+/// Room around the words of a tag, and between it and the name.
+const TAG_EXTRA: f32 = 8.0 + 14.0;
+
+/// Cord colours belong to the user, so a tag has only words, an icon and black and white: a cable
+/// is filled in, a program is not.
+fn tag_text(ui: &Ui, tag: Tag, long: bool, c: &Palette) -> Arc<Galley> {
+    let (icon, text, ink) = match (tag, long) {
+        (Tag::Cable, true) => (icon::PLUGS, "Virtual cable", c.row),
+        (Tag::Cable, false) => (icon::PLUGS, "Cable", c.row),
+        (Tag::Program, true) => (icon::APP_WINDOW, "Program, no cable", c.ink),
+        (Tag::Program, false) => (icon::APP_WINDOW, "No cable", c.ink),
+    };
+    fitted(ui, &format!("{icon} {text}"), body(12.0), ink, f32::INFINITY)
+}
+
+fn draw_tag(ui: &Ui, left: Pos2, tag: Tag, g: Arc<Galley>, c: &Palette) {
+    let rect = Rect::from_min_size(left - vec2(0.0, 8.5), vec2(g.size().x + 14.0, 17.0));
+    let fill = if tag == Tag::Cable { c.muted } else { Color32::TRANSPARENT };
+    ui.painter().rect(rect, 8.5, fill, Stroke::new(1.0, c.muted), StrokeKind::Inside);
+    ui.painter().galley(rect.center() - g.size() / 2.0, g, c.ink);
 }
 
 const LAMP_WIDTH: f32 = 28.0;
@@ -468,6 +507,7 @@ impl Window {
             title: if outgoing.is_empty() { format!("Send to {}", pc.name) } else { "Send another".into() },
             subtitle: if s.link.members.is_empty() { "No other PC yet".into() } else { "Plug in what should go there".into() },
             icon: icon::PLUS,
+            tag: None,
             present: pc.status == Status::Linked,
             pinned: false,
             warn: false,
@@ -554,6 +594,7 @@ impl Window {
             title: format!("Send to {}", pc.name),
             subtitle: String::new(),
             icon: icon::PLUS,
+            tag: None,
             present: pc.status == Status::Linked,
             pinned: false,
             warn: false,
@@ -592,6 +633,7 @@ impl Window {
                 title: &o.title,
                 subtitle: &o.subtitle,
                 icon: icon::ARROW_UP_RIGHT,
+                tag: None,
                 warn: false,
                 present: o.present,
                 held: false,
@@ -620,6 +662,7 @@ impl Window {
             title: &r.title,
             subtitle: &r.subtitle,
             icon: r.icon,
+            tag: r.tag,
             warn: r.warn,
             present: r.present,
             held: self.held == Some(Held::Source(r.what.clone())),
@@ -662,6 +705,7 @@ impl Window {
             title: &r.title,
             subtitle: &r.subtitle,
             icon: r.icon,
+            tag: r.tag,
             warn: r.warn,
             present: r.present,
             held: self.held == Some(Held::Dest(r.what.clone())),
@@ -741,14 +785,35 @@ impl Window {
         if !side.more.is_empty() {
             let rect = Rect::from_min_size(pos2(col.left, y), vec2(col.width, HEAD - 4.0));
             self.mark("more inputs", rect);
-            let n = side.more.len();
-            let text = if n == 1 { "1 more input".into() } else { format!("{n} more inputs") };
+            let text = Snapshot::more_text(&side, "input");
             if self.fold(ui, rect, &text, self.more_inputs).clicked() {
                 self.more_inputs = !self.more_inputs;
             }
             y += HEAD;
             if self.more_inputs {
                 side.more.iter().for_each(|r| show(self, ui, &mut y, r, true, true));
+            }
+        }
+        let rect = Rect::from_min_size(pos2(col.left, y), vec2(col.width, HEAD - 4.0));
+        self.mark("programs", rect);
+        if self.fold(ui, rect, "Sound from programs, no cable needed", self.programs).clicked() {
+            self.programs = !self.programs;
+        }
+        y += HEAD;
+        if self.programs {
+            let programs = s.programs();
+            let text = match programs.is_empty() {
+                _ if s.cables.no_program_sound => TOO_OLD,
+                true if s.cables.checked => "No program plays now. Start it, and it comes up here.",
+                _ => "",
+            };
+            if !text.is_empty() {
+                let g = fitted(ui, text, body(13.5), c.muted, col.width - 4.0);
+                ui.painter().galley(pos2(col.left + 2.0, y + 2.0), g, c.muted);
+                y += 24.0;
+            }
+            for r in programs.iter().filter(|r| !side.shown.iter().any(|x| x.what == r.what)) {
+                show(self, ui, &mut y, r, true, !choosing || self.listen || r.pinned);
             }
         }
         let rect = Rect::from_min_size(pos2(col.left, y), vec2(col.width, HEAD - 4.0));
@@ -788,8 +853,7 @@ impl Window {
         if !side.more.is_empty() {
             let rect = Rect::from_min_size(pos2(x, y), vec2(col.width, HEAD - 4.0));
             self.mark("more outputs", rect);
-            let n = side.more.len();
-            let text = if n == 1 { "1 more output".into() } else { format!("{n} more outputs") };
+            let text = Snapshot::more_text(&side, "output");
             if self.fold(ui, rect, &text, self.more_outputs).clicked() {
                 self.more_outputs = !self.more_outputs;
             }

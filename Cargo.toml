@@ -1,6 +1,6 @@
 [package]
 name = "shackpatch"
-version = "0.4.0"
+version = "0.5.0"
 description = "A switchboard for sound between Windows PCs"
 license = "MIT"
 readme = "README.md"
@@ -25,7 +25,8 @@ serde_json = "1.0.157"
 sha2 = "0.10.9"
 snow = { version = "0.10.3", default-features = false, features = ["std", "use-chacha20poly1305", "use-sha2", "use-curve25519", "use-getrandom"] }
 spake2 = "0.4.0"
-windows = { version = "0.62", features = ["Win32_NetworkManagement_WindowsFirewall", "Win32_Networking_WinHttp", "Win32_Networking_WinSock", "Win32_System_Com", "Win32_System_Diagnostics_Debug", "Win32_System_Ole", "Win32_System_Variant", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_Console", "Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Threading", "Win32_Media_Audio"] }
+windows = { version = "0.62", features = ["Win32_NetworkManagement_WindowsFirewall", "Win32_Networking_WinHttp", "Win32_Networking_WinSock", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Ole", "Win32_System_Variant", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_Console", "Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Threading", "Win32_Media_Audio"] }
+windows-core = "0.62"
 zeroize = "1.9.2"
 
 # The audio maths is unusably slow for long simulated tests without optimisation.

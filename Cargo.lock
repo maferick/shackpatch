@@ -2788,7 +2788,7 @@ dependencies = [
 
 [[package]]
 name = "shackpatch"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "audio_thread_priority",
@@ -2808,6 +2808,7 @@ dependencies = [
  "snow",
  "spake2",
  "windows",
+ "windows-core",
  "zeroize",
 ]
 

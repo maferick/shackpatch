@@ -117,6 +117,7 @@ pub struct Window {
     more_inputs: bool,
     more_outputs: bool,
     sounds: bool,
+    programs: bool,
     levels: BTreeMap<String, f32>,
     message: Option<(String, Instant)>,
     start_note: Option<String>,
@@ -293,11 +294,15 @@ impl Window {
                 println!("   incoming {:?} from {:?} color {:?} present {}", r.title, pc.name, s.color_of(&r.what), r.present);
             }
         }
+        let tag = |t: Option<rows::Tag>| t.map_or(String::new(), |t| format!(" [{t:?}]"));
         for r in s.inputs().shown {
-            println!("   input {:?}: {}{}", r.title, r.subtitle, if r.warn { "  (!)" } else { "" });
+            println!("   input {:?}{}: {}{}", r.title, tag(r.tag), r.subtitle, if r.warn { "  (!)" } else { "" });
         }
         for r in s.outputs().shown {
-            println!("   output {:?}: {}{}", r.title, r.subtitle, if r.warn { "  (!)" } else { "" });
+            println!("   output {:?}{}: {}{}", r.title, tag(r.tag), r.subtitle, if r.warn { "  (!)" } else { "" });
+        }
+        for r in s.programs() {
+            println!("   program {:?}: {}{}", r.title, r.subtitle, if r.warn { "  (!)" } else { "" });
         }
         for c in &s.cables.list {
             println!("   cable {:?} -> {:?}, listeners {:?}, players {:?}", c.play, c.record, c.listeners, c.players);
@@ -432,6 +437,7 @@ pub fn run(o: Options) -> Result<()> {
         ..Default::default()
     };
     let for_window = board.clone();
+    let first = !board.config().chosen;
     let result = eframe::run_native(
         "shackpatch",
         options,
@@ -462,6 +468,8 @@ pub fn run(o: Options) -> Result<()> {
                 more_inputs: false,
                 more_outputs: false,
                 sounds: false,
+                // Someone choosing for the first time should see that this exists.
+                programs: first,
                 levels: BTreeMap::new(),
                 message: None,
                 start_note,

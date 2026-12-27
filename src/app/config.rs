@@ -27,6 +27,21 @@ fn with_side(name: &str, side: &str) -> String {
     }
 }
 
+/// The sound of one program is kept as an input device with a name that no real device has:
+/// "Sound from WSJT-X (one program)". Versions before 0.5 then see an input that is unplugged, and
+/// keep its cords, name and colour. With a kind of its own they would call the settings damaged.
+const ONE_PROGRAM: (&str, &str) = ("Sound from ", " (one program)");
+
+/// The program, if this is not a device but the sound of one program.
+pub fn program_in(name: &str) -> Option<&str> {
+    name.strip_prefix(ONE_PROGRAM.0)?.strip_suffix(ONE_PROGRAM.1)
+}
+
+/// The inverse of `program_in`.
+pub fn program_input(program: &str) -> String {
+    format!("{}{program}{}", ONE_PROGRAM.0, ONE_PROGRAM.1)
+}
+
 /// How a `Source` or `Dest` is written in the settings. Before version 0.3 there was one other PC,
 /// so `pc` was missing; the rest is the same, so that 0.2 can still read the cords.
 #[derive(Serialize, Deserialize)]
@@ -54,6 +69,7 @@ impl Jack {
 pub enum Source {
     /// A line from another PC: the id of that PC, and the label it gave the line.
     Line(String, String),
+    /// Also the sound of one program, see `program_in`.
     Capture(String),
     /// One channel of an input device that the user split in two.
     Left(String),
@@ -93,15 +109,29 @@ impl TryFrom<Jack> for Source {
     }
 }
 
+/// The name of an input as people read it.
+fn plain(name: &str) -> &str {
+    program_in(name).map_or(name, |_| name.strip_suffix(ONE_PROGRAM.1).unwrap_or(name))
+}
+
 impl Source {
     /// Name on this PC, and the label other PCs see.
     pub fn label(&self) -> String {
         match self {
-            Source::Line(_, n) | Source::Capture(n) => n.clone(),
-            Source::Left(n) => with_side(n, "left"),
-            Source::Right(n) => with_side(n, "right"),
+            Source::Line(_, n) => n.clone(),
+            Source::Capture(n) => plain(n).into(),
+            Source::Left(n) => with_side(plain(n), "left"),
+            Source::Right(n) => with_side(plain(n), "right"),
             Source::Loopback(n) => format!("Sound on {n}"),
             Source::Tone => "Test tone".into(),
+        }
+    }
+
+    /// The program this is the sound of, if it is that kind of input.
+    pub fn program(&self) -> Option<&str> {
+        match self {
+            Source::Capture(n) | Source::Left(n) | Source::Right(n) => program_in(n),
+            _ => None,
         }
     }
 
@@ -318,10 +348,13 @@ pub struct TestSettings {
     /// these stand in for them. Sound to a pretend output is measured and thrown away.
     pub pretend_inputs: Vec<PretendInput>,
     pub pretend_outputs: Vec<String>,
-    /// Made-up programs, each with the pretend device it has open.
+    /// Made-up programs, each with the pretend device it has open. An empty device: it runs, but
+    /// without sound.
     pub pretend_programs: Vec<(String, String)>,
     /// The pretend output that Windows uses by default.
     pub pretend_default: Option<String>,
+    /// Behave like a Windows that cannot take the sound of one program.
+    pub no_program_sound: bool,
     /// Redraw as if the window were in front, or behind others, whatever it really is.
     pub in_front: Option<bool>,
     /// The code to show instead of a random one, so that a script can type it in another window.
@@ -466,6 +499,13 @@ pub fn computer_name() -> String {
 }
 
 impl Config {
+    /// The programs whose sound has a cord on any board, or a pin.
+    pub fn programs(&self) -> BTreeSet<String> {
+        let pinned = self.devices.iter().filter(|(_, d)| d.pinned).filter_map(|(k, _)| Source::from_key(k));
+        let corded = self.boards.iter().flat_map(|b| &b.patches).map(|p| p.from.clone());
+        corded.chain(pinned).filter_map(|s| s.program().map(String::from)).collect()
+    }
+
     pub fn display_name(&self) -> String {
         self.name.clone().unwrap_or_else(computer_name)
     }
@@ -869,6 +909,21 @@ mod tests {
         back.hear(&new.shared).unwrap();
         assert_eq!(back.boards, new.boards);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn older_versions_see_the_sound_of_a_program_as_an_unplugged_input() {
+        let s = Source::Capture(program_input("WSJT-X"));
+        assert_eq!((s.program(), s.label()), (Some("WSJT-X"), "Sound from WSJT-X".into()));
+        assert_eq!(Source::Left(program_input("WSJT-X")).label(), "Sound from WSJT-X left");
+        assert_eq!(Source::from_key(&s.key()), Some(s.clone()));
+        assert_eq!(serde_json::to_string(&s).unwrap(), r#"{"kind":"capture","name":"Sound from WSJT-X (one program)"}"#);
+        // Cords on any board count, and so do pins.
+        let mut c = Config::default();
+        c.boards.push(SavedBoard { patches: vec![Patch { from: s, to: Dest::Silent }], ..SavedBoard::default() });
+        c.devices.entry(Source::Capture(program_input("Fldigi")).key()).or_default().pinned = true;
+        c.devices.entry(Source::Capture(program_input("JTDX")).key()).or_default().color = Some(1);
+        assert_eq!(c.programs().into_iter().collect::<Vec<_>>(), ["Fldigi", "WSJT-X"]);
     }
 
     #[test]

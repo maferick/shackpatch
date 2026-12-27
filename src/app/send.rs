@@ -7,6 +7,7 @@ use shackpatch::packetizer::Packetizer;
 
 use super::devices::{Kind, find};
 use super::input::Input;
+use super::program::Program;
 use super::{Pacer, config, now_ns, use_audio_priority};
 use crate::{SendArgs, Source};
 
@@ -20,6 +21,7 @@ fn open(args: &SendArgs) -> Result<(Input, String)> {
     match &args.source {
         Source::Capture(d) => device(Kind::Capture, d, false),
         Source::Loopback(d) => device(Kind::Playback, d, true),
+        Source::Program(n) => Ok((Input::Program(Program::open(n, now_ns())?), format!("the sound of {n}"))),
         Source::Tone(hz) => {
             Ok((Input::tone(*hz, args.tone_clock_ppm), format!("{hz} Hz test tone at -6 dBFS")))
         }

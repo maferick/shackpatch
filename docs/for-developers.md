@@ -18,6 +18,13 @@ three PCs makes three streams, each with its own thread and session, so a PC tha
 nothing away from the others. Cords are kept with the id of the PC, not its name. A line that arrives is
 never sent on.
 
+The sound of one program comes from Windows' process loopback, asked for in 48 kHz stereo. It takes a process
+and everything that one started, on whichever output they play. A program is kept by its name. Every second
+ShackPatch looks which processes have it, and mixes the copies if there are several. Windows takes this sound
+after the program's own slider in the volume mixer, but before the volume of the device. In the settings such
+an input is stored as a recording device called "Sound from WSJT-X (one program)", because versions before 0.5
+would call a file with an unknown kind of input damaged. They show it as unplugged and keep it.
+
 Version 0.2 shows one other PC at a time and says in its messages whether that is you (`shows`). From 0.3
 on it is always true, and the rest of the format is the same, so both can be in one station.
 
@@ -45,8 +52,9 @@ instead.
                 (what counts as a newer version)
     src/app/    board (what is wanted), station_boards (this PC's side of those),
                 patching (makes it run), taps (one stream per input),
+                program (the sound of one program),
                 transmit (the safe and armed gate), cables (which devices are one
-                virtual cable, and who uses it), stalls (how late the audio threads run),
+                virtual cable, who uses it, and which programs run), stalls (how late the audio threads run),
                 secret (the station key in the settings), net, devices, input, config,
                 update (looks for a newer version and installs it), http, firewall, autostart, and
                 the send and recv commands
@@ -86,13 +94,13 @@ linker (260 characters). Move the project or set `CARGO_TARGET_DIR` to a short p
 2. If a crate was added or updated, run `python tools/notices.py`. It writes
    `THIRD-PARTY-NOTICES.md` again, and stops at a licence that is not on its list. A test fails if you
    forget.
-3. Commit, and push a tag with the same version: `git tag v0.4.0`, `git push origin v0.4.0`.
+3. Commit, and push a tag with the same version: `git tag v0.5.0`, `git push origin v0.5.0`.
 4. The workflow `release.yml` tests, builds, and makes a **draft** release. Download its
    `shackpatch.exe` and try it. Write what is new.
 5. Publish the draft, **not** as a pre-release, and leave **Set as the latest release** on. From then
    on running copies find it. They ignore drafts and pre-releases.
 
-A tag must look like `v0.4.0` and the program must be called `shackpatch.exe`, or updating does not
+A tag must look like `v0.5.0` and the program must be called `shackpatch.exe`, or updating does not
 work. If you ever change the network format, raise the version in `wire.rs`, and keep the beacon as it
 is, so that both sides can say who is older.
 
@@ -105,15 +113,23 @@ The same program has commands for a terminal:
     shackpatch recv --listen 127.0.0.1:47000 --sink "Speakers"
     shackpatch send --to 127.0.0.1:47000 --source tone:1000 --gain-db -30
 
-`cables` shows which devices belong together as a cable, and which programs have a device open.
+`cables` shows which devices belong together as a cable, which programs have a device open, and whose sound
+can be taken without a cable.
 
 `send` and `recv` test the sound engine alone, without a station and so without protection. That is
 why they only accept addresses on this PC.
 
-`--source` is a device, `loopback:<playback device>` or `tone:<Hz>`. `--sink` is a device,
+`--source` is a device, `loopback:<playback device>`, `program:<name>` or `tone:<Hz>`. `--sink` is a device,
 `wav:<file>` or `null`. See `shackpatch send --help` and `shackpatch recv --help`. The receiver prints
 each second: packets received, lost, late, reordered and duplicated; how often the buffer ran dry;
 its lowest/average/highest level; and the speed correction in ppm.
+
+One test plays real sound and is skipped unless you ask for it. It needs VB-CABLE, and nobody listening to that
+cable. It pairs two PCs inside one process, closes and restarts a program that plays, and records what
+arrives:
+
+    set SHACKPATCH_EXE=C:\path\to\shackpatch.exe
+    cargo test --release real_program -- --ignored --nocapture
 
 For the window: `--config <file>` uses another settings file, so two can run on one PC (give them
 different ports). `--listen-on 127.0.0.1` keeps it off the network whatever the settings say.
@@ -136,7 +152,8 @@ get stand-in devices. Those come from a `test` section in the settings file:
 random, and `twice_to_old` sends sound twice to versions before 0.4 as well. Like the rest of the section,
 these are ignored without `--test`.
 
-With stand-ins no real device is opened. `pretend_programs` are programs that have a device open,
+With stand-ins no real device is opened. `pretend_programs` are programs that have a device open (an empty name: the
+program runs without sound; twice the same: it runs twice), `no_program_sound` acts like an old Windows,
 `pretend_default` is Windows' default output. `in_front` (true or false) sets how lively the lamps are. The buttons that open a web page or Windows' settings
 only print what they would open. `record_to` saves what reaches each output. With `--test`,
 `--script <file>` operates the window with simulated clicks; the steps are listed in

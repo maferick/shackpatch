@@ -11,6 +11,7 @@ use shackpatch::resample::Resampler;
 use super::config::Channel;
 use super::devices::{Endpoint, Health};
 use super::now_ns;
+use super::program::Program;
 
 /// The channel choice, readable from the audio thread.
 #[derive(Default)]
@@ -34,6 +35,7 @@ impl ChannelSwitch {
 pub enum Input {
     Tone { hz: f64, rate: f64, start_ns: u64, made: u64 },
     Device(DeviceInput),
+    Program(Program),
 }
 
 pub struct DeviceInput {
@@ -83,6 +85,7 @@ impl Input {
                 *made += 1;
                 Some((cycles.fract() * std::f64::consts::TAU).sin() as f32 * 0.5)
             }
+            Input::Program(p) => p.next(now_ns).map(|[l, r]| (l + r) / 2.0),
             Input::Device(DeviceInput { samples, resampler: None, .. }) => samples.pop().ok(),
             Input::Device(DeviceInput { samples, resampler: Some(r), .. }) => {
                 (samples.slots() >= r.needed()).then(|| r.next(|| samples.pop().unwrap_or(0.0)))
@@ -91,9 +94,10 @@ impl Input {
     }
 
     /// Err once the device has stopped working.
-    pub fn check(&self) -> Result<()> {
+    pub fn check(&mut self) -> Result<()> {
         match self {
             Input::Tone { .. } => Ok(()),
+            Input::Program(p) => p.check(),
             Input::Device(d) => d.health.check(),
         }
     }
@@ -102,6 +106,7 @@ impl Input {
     pub fn losses(&self) -> (u64, u64) {
         match self {
             Input::Tone { .. } => (0, 0),
+            Input::Program(p) => (p.glitches, 0),
             Input::Device(d) => (d.health.glitches.load(Relaxed), d.dropped.load(Relaxed)),
         }
     }
