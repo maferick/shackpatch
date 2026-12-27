@@ -41,18 +41,18 @@ The same small program runs on every PC. There is nothing to install.
   free. For the sound a program makes you need none. [Programs and virtual cables](docs/virtual-cables.md)
   explains it.
 
-## Start in five steps
+## Start here
+
+**[Your first setup, step by step](docs/first-setup.md)** takes one station from nothing to FT8 on the air, with a
+picture for each step. In short:
 
 1. Download `shackpatch.exe` from the [Releases page](https://github.com/maferick/shackpatch/releases), put it in a
    folder like Documents on each PC, and double-click it.
 2. Windows may say it does not know the program: choose **More info**, then **Run anyway**. It
    also asks whether the program may use the network. Allow it on **private** networks, on each PC.
-3. Pair them, once: click **Start a station** on one PC and then **Add a PC**. Type the code it shows
-   on the other PC. For a third PC, click **Add a PC** again, in Settings.
-4. **Pin** the inputs and outputs you use, and give them your own names.
-5. Drag from the round jack of an input to the jack of an output.
-
-[Getting started](docs/getting-started.md) walks through each step.
+3. Click **Start a station** on one PC and then **Add a PC**. Type the code it shows on the other PC.
+4. **Pin** the inputs and outputs you use, and drag a cord from the round jack of an input to the jack of
+   an output.
 
 ## Where it stands
 
@@ -75,7 +75,8 @@ This is an early version. Read this before you connect a transmitter.
 
 ## More to read
 
-- [Getting started](docs/getting-started.md)
+- [Your first setup, step by step](docs/first-setup.md)
+- [Using the board](docs/getting-started.md): cords, more PCs, and boards for the whole station
 - [Programs and virtual cables](docs/virtual-cables.md)
 - [The transmitter switch](docs/transmitter.md)
 - [Settings, and what to do when something does not work](docs/settings-and-problems.md)

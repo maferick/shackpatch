@@ -13,6 +13,9 @@ use crate::app::config::{Dest, Source, split_name};
 const GET_CABLE: &str = "https://vb-audio.com/Cable/";
 const SOUND_SETTINGS: &str = "ms-settings:sound";
 
+/// The list of programs on the board.
+pub const PROGRAMS: &str = "Sound from programs, no cable needed";
+
 /// Said where the programs would be.
 pub const TOO_OLD: &str = "This Windows is too old for this. It takes Windows 11, or a late Windows 10.";
 
@@ -146,6 +149,14 @@ impl Snapshot {
     /// What to use instead of a cable for the sound of a program.
     fn without_cable(&self, c: &Cable) -> String {
         format!("\"Sound from {}\"", c.players.first().map_or("<program>", |u| &u.name))
+    }
+
+    /// Where to find that. It leaves its list once it is pinned or has a cord.
+    fn easier(&self, c: &Cable) -> String {
+        let name = c.players.first().map(|u| &u.name);
+        let on_board = self.inputs().shown.iter().any(|r| r.tag == Some(Tag::Program) && r.what.program() == name.map(|n| n.as_str()));
+        let place = if on_board { "It is on the board already.".into() } else { format!("Look below the inputs, in \"{PROGRAMS}\".") };
+        format!("Easier, and without a cable: {}. {place}", self.without_cable(c))
     }
 
     /// Whether what is plugged in here needs a cable at all.
@@ -324,7 +335,7 @@ impl Window {
         ui.add(Label::new(how).wrap());
         small(ui, format!("{who}."));
         if !playback && !s.cables.no_program_sound {
-            small(ui, format!("Easier: {} under Programs. That needs no cable.", s.without_cable(c)));
+            small(ui, s.easier(c));
         }
         if c.mixer {
             small(ui, "VoiceMeeter's own settings decide what comes out of it.");
@@ -503,6 +514,16 @@ mod tests {
         let mut s = pc(&["A", "B"], vec![]);
         s.config.chosen = true;
         assert_eq!(Snapshot::more_text(&s.inputs(), "input"), "2 more inputs, virtual cables");
+    }
+
+    #[test]
+    fn says_where_the_program_is_by_the_name_on_screen() {
+        let mut s = pc(&["A"], vec![]);
+        assert!(s.easier(&s.cables.list[0]).ends_with("Look below the inputs, in \"Sound from programs, no cable needed\"."));
+        s.cables.list[0].players.push(User { name: "WSJT-X".into(), pid: 1, active: true, volume: 100 });
+        s.config.devices.entry(Source::Capture(program_input("WSJT-X")).key()).or_default().pinned = true;
+        s.config.chosen = true;
+        assert_eq!(s.easier(&s.cables.list[0]), "Easier, and without a cable: \"Sound from WSJT-X\". It is on the board already.");
     }
 
     #[test]

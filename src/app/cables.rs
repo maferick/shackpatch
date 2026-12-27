@@ -31,11 +31,11 @@ pub struct End {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct User {
     pub name: String,
-    pid: u32,
+    pub pid: u32,
     /// Sound is running. Otherwise the program is there, but silent.
     pub active: bool,
     /// Its slider in the Windows volume mixer, in percent. 0 when it is muted there.
-    volume: u32,
+    pub volume: u32,
 }
 
 /// What is played into it comes out of the recording device.

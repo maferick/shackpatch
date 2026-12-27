@@ -13,7 +13,7 @@ use shackpatch::link::Status;
 use shackpatch::wire::Age;
 
 use super::details::Open;
-use super::cables::TOO_OLD;
+use super::cables::{PROGRAMS, TOO_OLD};
 use super::rows::{Mood, Outgoing, Row, Tag};
 use super::station::Card;
 use super::theme::*;
@@ -796,15 +796,17 @@ impl Window {
         }
         let rect = Rect::from_min_size(pos2(col.left, y), vec2(col.width, HEAD - 4.0));
         self.mark("programs", rect);
-        if self.fold(ui, rect, "Sound from programs, no cable needed", self.programs).clicked() {
+        if self.fold(ui, rect, PROGRAMS, self.programs).clicked() {
             self.programs = !self.programs;
         }
         y += HEAD;
         if self.programs {
-            let programs = s.programs();
-            let text = match programs.is_empty() {
+            let all = s.programs();
+            let left: Vec<_> = all.iter().filter(|r| !side.shown.iter().any(|x| x.what == r.what)).collect();
+            let text = match (all.is_empty(), left.is_empty()) {
                 _ if s.cables.no_program_sound => TOO_OLD,
-                true if s.cables.checked => "No program plays now. Start it, and it comes up here.",
+                (true, _) if s.cables.checked => "No program plays now. Start it, and it comes up here.",
+                (false, true) => "Every program that plays is on the board already.",
                 _ => "",
             };
             if !text.is_empty() {
@@ -812,7 +814,7 @@ impl Window {
                 ui.painter().galley(pos2(col.left + 2.0, y + 2.0), g, c.muted);
                 y += 24.0;
             }
-            for r in programs.iter().filter(|r| !side.shown.iter().any(|x| x.what == r.what)) {
+            for r in left {
                 show(self, ui, &mut y, r, true, !choosing || self.listen || r.pinned);
             }
         }

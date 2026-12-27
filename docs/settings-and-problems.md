@@ -12,7 +12,7 @@ What each setting means, and the problems people run into most.
 | Sound to the other PCs | Whether everything is sent twice. See below                          |
 | Cables on this PC     | The virtual cables, what each is used for, and whether you need one  |
 | Windows Firewall      | Whether other PCs can get in, with a button to allow it              |
-| Start with Windows    | Off unless you turn it on                                            |
+| Starting up           | **Start with Windows**, off unless you turn it on                    |
 | New versions          | Whether to look for one every day. See below                         |
 | Advanced: Buffer      | Sound held in reserve, 40 ms normally. Raise it if sound drops out   |
 | Advanced: Port        | 47000 normally                                                       |
