@@ -1,12 +1,12 @@
 use std::io::ErrorKind;
-use std::net::UdpSocket;
+use std::net::{ToSocketAddrs, UdpSocket};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::thread::{JoinHandle, sleep, spawn};
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
 use shackpatch::WIRE_RATE;
 use shackpatch::engine::{Intake, Playout, receiver};
 use shackpatch::packet::Packet;
@@ -153,8 +153,10 @@ fn counters_text(c: [i64; 10]) -> String {
 }
 
 pub fn run(args: RecvArgs) -> Result<()> {
-    let socket = UdpSocket::bind(&args.listen)
-        .with_context(|| format!("cannot listen on {}", args.listen))?;
+    let on = args.listen.to_socket_addrs().ok().and_then(|mut a| a.next());
+    let on = on.with_context(|| format!("\"{}\" is not an address and port", args.listen))?;
+    ensure!(on.ip().is_loopback(), "recv has no protection, so it only listens on 127.0.0.1. Use the window between PCs");
+    let socket = UdpSocket::bind(on).with_context(|| format!("cannot listen on {on}"))?;
     socket.set_read_timeout(Some(Duration::from_millis(100)))?;
 
     let stats = Arc::new(PlayoutStats::default());

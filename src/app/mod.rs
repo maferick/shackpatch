@@ -10,7 +10,8 @@ pub mod patching;
 pub mod recv;
 pub mod send;
 pub mod stalls;
-pub mod station;
+pub mod secret;
+pub mod taps;
 pub mod transmit;
 
 use std::sync::OnceLock;

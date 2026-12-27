@@ -2,7 +2,7 @@
 //! the device, from its left and right halves, and the level lamps.
 //!
 //! Opening an input makes Windows show "microphone in use" and can push a Bluetooth headset into
-//! its call mode, so a station runs only while a cord or a visible lamp needs it.
+//! its call mode, so an input is open only while a cord or a visible lamp needs it.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering::Relaxed};
@@ -244,22 +244,22 @@ fn run(key: &Key, test: Option<&TestSettings>, s: &Shared) -> Result<()> {
     Ok(())
 }
 
-struct Station(Arc<Shared>);
+struct OpenInput(Arc<Shared>);
 
-impl Drop for Station {
+impl Drop for OpenInput {
     fn drop(&mut self) {
         self.0.stop.store(true, Relaxed);
     }
 }
 
-/// All stations on the air.
+/// All inputs that are open.
 #[derive(Default)]
-pub struct Stations {
-    on: BTreeMap<Key, Station>,
+pub struct OpenInputs {
+    on: BTreeMap<Key, OpenInput>,
     failed: BTreeMap<Key, (Instant, String)>,
 }
 
-impl Stations {
+impl OpenInputs {
     /// Starts what is needed and stops the rest.
     pub fn keep(&mut self, needed: &BTreeSet<Key>, test: Option<&TestSettings>) {
         self.on.retain(|k, s| {
@@ -275,7 +275,7 @@ impl Stations {
                 continue;
             }
             let shared = Arc::new(Shared::default());
-            self.on.insert(k.clone(), Station(shared.clone()));
+            self.on.insert(k.clone(), OpenInput(shared.clone()));
             // Opened over there because a slow device must not hold up the cords.
             let (key, test) = (k.clone(), test.cloned());
             spawn(move || {
@@ -287,12 +287,12 @@ impl Stations {
         }
     }
 
-    /// Listens to a station that `keep` was told about.
+    /// Listens to an input that `keep` was told about.
     pub fn tap(&self, k: &Key) -> Result<Tap> {
         if let Some((_, e)) = self.failed.get(k) {
             bail!("{e}");
         }
-        let Some(Station(shared)) = self.on.get(k) else { bail!("the device is not open yet") };
+        let Some(OpenInput(shared)) = self.on.get(k) else { bail!("the device is not open yet") };
         let (samples, start) = shared.splitter.lock().unwrap().add();
         Ok(Tap { samples, start, shared: shared.clone() })
     }
@@ -304,7 +304,7 @@ impl Stations {
 
     /// Input devices found to have only one channel.
     pub fn mono(&self) -> impl Iterator<Item = &String> {
-        let one = |s: &Station| s.0.channels.load(Relaxed) == 1;
+        let one = |s: &OpenInput| s.0.channels.load(Relaxed) == 1;
         self.on.iter().filter(move |(k, s)| !k.loopback && one(s)).map(|(k, _)| &k.name)
     }
 }
@@ -341,10 +341,10 @@ mod tests {
         let sources = [Source::Left("Radio".into()), Source::Right("Radio".into())];
         let needed: BTreeSet<Key> = sources.iter().filter_map(Key::of).collect();
         assert_eq!(needed.len(), 1);
-        let mut stations = Stations::default();
-        stations.keep(&needed, Some(&test));
+        let mut inputs = OpenInputs::default();
+        inputs.keep(&needed, Some(&test));
         let key = needed.first().unwrap();
-        let mut tap = stations.tap(key).unwrap();
+        let mut tap = inputs.tap(key).unwrap();
         sleep(Duration::from_millis(400));
         let frames: Vec<Pair> = std::iter::from_fn(|| tap.next()).collect();
         assert!(frames.len() > 9600, "{}", frames.len());
@@ -360,8 +360,8 @@ mod tests {
         };
         assert!(strength(0, 700.0) > 0.05 && strength(1, 1900.0) > 0.05);
         assert!(strength(0, 1900.0) < 1e-4 && strength(1, 700.0) < 1e-4);
-        assert_eq!(stations.mono().count(), 0);
-        stations.keep(&BTreeSet::new(), Some(&test));
-        assert!(stations.tap(key).is_err());
+        assert_eq!(inputs.mono().count(), 0);
+        inputs.keep(&BTreeSet::new(), Some(&test));
+        assert!(inputs.tap(key).is_err());
     }
 }

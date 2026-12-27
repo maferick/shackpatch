@@ -6,6 +6,7 @@ mod panel;
 mod rows;
 mod script;
 mod settings;
+mod station;
 mod theme;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -18,7 +19,6 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow};
 use eframe::egui::{self, Align, Layout, RichText, Stroke, Ui};
 use egui_phosphor::regular as icon;
-use shackpatch::link::{Found, Peer};
 
 use crate::app::board::{Board, LinkView, PatchView};
 use crate::app::cables::Cables;
@@ -30,6 +30,7 @@ use panel::Held;
 use rows::Mood;
 use script::Script;
 use settings::Draft;
+use station::Doing;
 use theme::*;
 
 pub struct Options {
@@ -97,6 +98,7 @@ pub struct Window {
     alias: String,
     naming: Option<Naming>,
     board_name: String,
+    doing: Doing,
     /// Lamps for every input while the user is choosing.
     listen: bool,
     more_inputs: bool,
@@ -118,7 +120,7 @@ impl Snapshot {
         let armed = board.armed();
         let cables = board.cables.lock().unwrap().clone();
         let seen = board.seen.lock().unwrap();
-        let problems = [start_note, &seen.port_error, &seen.save_error];
+        let problems = [start_note, &seen.port_error, &seen.save_error, &seen.key_error];
         Snapshot {
             config,
             link,
@@ -137,14 +139,10 @@ impl Snapshot {
     }
 
     pub fn peer_name(&self) -> String {
-        let name = self.link.peer.as_ref().and_then(|p| p.name.clone());
+        let on_board = self.link.members.iter().find(|m| Some(&m.id) == self.link.other.as_ref());
+        let name = on_board.map(|m| m.name.clone()).or_else(|| self.config.peer.as_ref()?.name.clone());
         name.unwrap_or_else(|| "the other PC".into())
     }
-}
-
-/// Chooses this PC as the other one.
-fn link_button(board: &Board, f: &Found) {
-    board.choose_peer(Some(Peer { id: Some(f.id.clone()), name: Some(f.name.clone()), addr: f.addr }));
 }
 
 impl Window {
@@ -271,6 +269,8 @@ impl Window {
     fn report(&mut self, s: &Snapshot, title: &str) {
         println!("== {} {title}", s.config.display_name());
         println!("   board {:?}, line: {}", s.config.boards[s.config.board].name, s.line_text().0);
+        s.report_station();
+        println!("   refused {} datagrams", self.board.net.refused.load(Relaxed));
         for r in s.incoming() {
             println!("   incoming {:?} color {:?} present {}", r.title, s.color_of(&r.what), r.present);
         }
@@ -341,13 +341,13 @@ impl eframe::App for Window {
                 .exact_size(340.0)
                 .resizable(false)
                 .frame(bar(c.panel, 18, 12))
-                .show(ui, |ui| self.settings(ui, &s));
+                .show(ui, |ui| self.settings(ui, &s, true));
         }
         egui::CentralPanel::default().frame(bar(c.panel, 18, 4)).show(ui, |ui| {
             self.banners(ui, &s);
             if self.settings_open && !beside {
                 self.board.watch.lock().unwrap().clear();
-                self.settings(ui, &s);
+                self.settings(ui, &s, false);
             } else {
                 self.panel(ui, &s);
             }
@@ -421,6 +421,7 @@ pub fn run(o: Options) -> Result<()> {
                 alias: String::new(),
                 naming: None,
                 board_name: String::new(),
+                doing: Doing::default(),
                 listen: false,
                 more_inputs: false,
                 more_outputs: false,

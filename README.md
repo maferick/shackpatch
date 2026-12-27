@@ -39,7 +39,8 @@ The same small program runs on both PCs. There is nothing to install.
    double-click it.
 2. Windows may say it does not know the program: choose **More info**, then **Run anyway**. It
    also asks whether the program may use the network. Allow it on **private** networks, on both PCs.
-3. When the dark strip says it found the other PC, click **Link the two PCs**. Once is enough.
+3. Pair them, once: click **Start a station** on one PC and then **Add a PC**. Type the code it shows
+   on the other PC.
 4. **Pin** the inputs and outputs you use, and give them your own names.
 5. Drag from the round jack of an input to the jack of an output.
 
@@ -52,8 +53,9 @@ This is an early version. Read this before you connect a transmitter.
 - **Not yet tried with a real radio.** It has been tested with two copies on one PC, and with a real
   VB-CABLE. Two real PCs, a real radio interface and long sessions still have to be tried.
 - **Tested on Windows 11 only.**
-- **No password and no encryption.** Any PC on your network can link to it. Use it on your own
-  network only.
+- **Only PCs you paired can link**, and everything between them is encrypted. That part has not been
+  checked by a security professional. [Security](docs/security.md) says what it does and does not
+  protect.
 - **The transmit switch only holds back sound from ShackPatch.** It does not key your radio or stop
   it from being keyed, and other programs can still play to the same output.
   See [The transmitter switch](docs/transmitter.md).
@@ -66,6 +68,7 @@ This is an early version. Read this before you connect a transmitter.
 - [Virtual cables](docs/virtual-cables.md)
 - [The transmitter switch](docs/transmitter.md)
 - [Settings, and what to do when something does not work](docs/settings-and-problems.md)
+- [Security](docs/security.md)
 - [For developers](docs/for-developers.md): how it works, how to build it
 
 ## Licence

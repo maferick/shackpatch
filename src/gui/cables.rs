@@ -301,7 +301,16 @@ mod tests {
         let names = |v: &[End]| v.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
         Snapshot {
             config,
-            link: LinkView { status: Status::NoPeer, peer: None, found: vec![], lines: vec![] },
+            link: LinkView {
+                station: None,
+                status: Status::NoPeer,
+                other: None,
+                members: vec![],
+                found: vec![],
+                lines: vec![],
+                adding: None,
+                joining: None,
+            },
             cables: Cables { checked: true, list: pair(&play, &record) },
             captures: names(&record),
             playbacks: names(&play),

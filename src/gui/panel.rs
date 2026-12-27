@@ -14,7 +14,7 @@ use shackpatch::link::Status;
 use super::details::Open;
 use super::rows::{Mood, Row};
 use super::theme::*;
-use super::{Snapshot, Window, link_button};
+use super::{Snapshot, Window};
 use crate::app::config::{Dest, Patch, Source};
 use crate::app::patching::segments;
 
@@ -27,6 +27,8 @@ const GRAB: f32 = 40.0;
 /// Space around the rows on the strip.
 const INSET: f32 = 12.0;
 const WIDEST: f32 = 1240.0;
+/// Height of a line of text on the strip.
+const NOTE: f32 = 26.0;
 
 /// The end of a cord the user is holding.
 #[derive(Clone, PartialEq)]
@@ -362,9 +364,10 @@ impl Window {
         let c = &STRIP;
         let (incoming, outgoing) = (s.incoming(), s.outgoing());
         let peer = s.peer_name();
-        let offers: Vec<_> = if s.link.peer.is_none() { s.link.found.clone() } else { vec![] };
+        let card = s.card(&self.doing);
+        let misfits = if s.link.status == Status::Linked { vec![] } else { s.misfits() };
         let rows = incoming.len().max(outgoing.len() + 1) as f32;
-        let height = 40.0 + offers.len() as f32 * 40.0 + rows * (ROW + GAP) + INSET - GAP;
+        let height = 40.0 + card.height() + misfits.len() as f32 * NOTE + rows * (ROW + GAP) + INSET - GAP;
         let area = Rect::from_min_size(pos2(col.left, top), vec2(col.right - col.left, height));
         self.mark("strip", area);
         ui.painter().rect_filled(area, 8.0, c.panel);
@@ -373,7 +376,7 @@ impl Window {
         let (text, mood) = s.line_text();
         let lamp = if mood == Mood::Good { LAMP } else { AMBER };
         ui.painter().circle_filled(line.left_center() + vec2(5.0, 1.0), 5.0, lamp);
-        let title = if s.link.peer.is_some() { format!("Line to {peer}") } else { "Line to the other PC".into() };
+        let title = if s.link.other.is_some() { format!("Line to {peer}") } else { "Line to the other PC".into() };
         let half = line.width() / 2.0 - 20.0;
         let g = fitted(ui, &title, strong(15.0), c.ink, half);
         ui.painter().galley(pos2(line.min.x + 18.0, line.center().y + 1.0 - g.size().y / 2.0), g, c.ink);
@@ -382,18 +385,14 @@ impl Window {
         ui.painter().galley(pos2(line.max.x - g.size().x, line.center().y + 1.0 - g.size().y / 2.0), g, color);
 
         let mut y = area.min.y + 40.0;
-        for f in &offers {
-            let row = Rect::from_min_size(pos2(area.min.x + INSET, y), vec2(area.width() - 2.0 * INSET, 34.0));
-            let button = Rect::from_min_max(pos2(row.max.x - 126.0, row.min.y + 2.0), pos2(row.max.x, row.max.y - 2.0));
-            let text = format!("Found {} on your network.", f.name);
-            let g = fitted(ui, &text, strong(15.0), c.ink, button.min.x - row.min.x - 34.0);
-            ui.painter().galley(pos2(row.min.x + 22.0, row.center().y - g.size().y / 2.0), g, c.ink);
-            self.mark(&format!("found:{}", f.name), button);
-            let text = RichText::new("Link the two PCs").font(strong(15.0)).color(HOLE);
-            if ui.put(button, egui::Button::new(text).fill(hex_ring())).clicked() {
-                link_button(&self.board, f);
-            }
-            y += 40.0;
+        let across = |y, height| Rect::from_min_size(pos2(area.min.x + INSET + 22.0, y), vec2(area.width() - 2.0 * INSET - 22.0, height));
+        self.station_card(ui, s, &card, across(y, card.height() - 6.0));
+        y += card.height();
+        for text in &misfits {
+            let at = across(y, NOTE);
+            let g = fitted(ui, text, body(14.0), c.warn_text, at.width());
+            ui.painter().galley(pos2(at.min.x, at.center().y - g.size().y / 2.0), g, c.warn_text);
+            y += NOTE;
         }
 
         let inner = Columns { left: col.left + INSET, right: col.right - INSET, width: col.width - INSET };
@@ -444,7 +443,7 @@ impl Window {
         let what = Row {
             what: Dest::Peer,
             title: if outgoing.is_empty() { format!("Send to {peer}") } else { "Send another".into() },
-            subtitle: if s.link.peer.is_none() { "No other PC chosen yet".into() } else { "Plug in what should go there".into() },
+            subtitle: if s.link.other.is_none() { "No other PC yet".into() } else { "Plug in what should go there".into() },
             icon: icon::PLUS,
             present: s.link.status == Status::Linked,
             pinned: false,
@@ -794,8 +793,4 @@ impl Window {
             }
         }
     }
-}
-
-fn hex_ring() -> Color32 {
-    RING.lerp_to_gamma(Color32::WHITE, 0.35)
 }

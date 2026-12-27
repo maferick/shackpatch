@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use shackpatch::pairing::SavedMember;
 
 pub const DEFAULT_PORT: u16 = 47_000;
 const FIRST_BOARD: &str = "Default";
@@ -134,7 +135,18 @@ pub struct SourceSettings {
 pub struct SavedPeer {
     pub id: Option<String>,
     pub name: Option<String>,
-    pub address: std::net::SocketAddr,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedStation {
+    pub name: String,
+    /// The station key, protected by Windows. See `secret`.
+    pub key: String,
+    #[serde(default)]
+    pub members: Vec<SavedMember>,
+    /// A member that has made a new station key since, so that this one no longer links to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_key_by: Option<String>,
 }
 
 /// What the user decided about one device, or about one line from the other PC.
@@ -218,6 +230,10 @@ pub struct TestSettings {
     pub pretend_default: Option<String>,
     /// Redraw as if the window were in front, or behind others, whatever it really is.
     pub in_front: Option<bool>,
+    /// The code to show instead of a random one, so that a script can type it in another window.
+    pub code: Option<String>,
+    /// How long a code lasts, instead of two minutes.
+    pub code_lasts_s: Option<f64>,
     /// Folder for a WAV file of what reaches each pretend output, one per cord.
     pub record_to: Option<PathBuf>,
 }
@@ -235,9 +251,11 @@ pub struct Config {
     pub name: Option<String>,
     /// Random; tells PCs apart even when they have the same name.
     pub id: String,
+    /// The PC on the board. Without a station, this is left over from a version without pairing.
     pub peer: Option<SavedPeer>,
-    /// Link to the first PC that chooses this one. Off after unlinking by hand.
-    pub accept_link: bool,
+    /// The station this PC is a member of.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub station: Option<SavedStation>,
     pub port: u16,
     pub buffer_ms: u32,
     pub look: Look,
@@ -274,7 +292,7 @@ impl Default for Config {
             name: None,
             id: format!("{:016x}", random()),
             peer: None,
-            accept_link: true,
+            station: None,
             port: DEFAULT_PORT,
             buffer_ms: 40,
             look: Look::Windows,
@@ -439,6 +457,9 @@ impl Config {
         if self.peer.as_ref().is_some_and(is_self) {
             self.peer = None;
         }
+        if let Some(s) = &mut self.station {
+            s.members.retain(|m| !m.id.ends_with(&suffix));
+        }
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -455,7 +476,7 @@ mod tests {
 
     #[test]
     fn settings_copied_to_the_other_pc_do_not_link_it_to_itself() {
-        let peer = |id: String| SavedPeer { id: Some(id), name: None, address: ([10, 0, 0, 2], 47000).into() };
+        let peer = |id: String| SavedPeer { id: Some(id), name: None };
         let mut c = Config { peer: Some(peer(format!("x-{}", computer_name()))), ..Config::default() };
         c.forget_self();
         assert_eq!(c.peer, None);
@@ -488,7 +509,7 @@ mod tests {
         assert_eq!(serde_json::from_str::<Config>(&text).unwrap(), c);
         assert!(!text.contains("listen_on") && !text.contains("test\":"));
         let old: Config = serde_json::from_str("{\"port\": 5000}").unwrap();
-        assert_eq!((old.port, old.buffer_ms, old.accept_link), (5000, 40, true));
+        assert_eq!((old.port, old.buffer_ms, old.station), (5000, 40, None));
     }
 
     #[test]
@@ -519,7 +540,7 @@ mod tests {
     #[test]
     fn stand_in_devices_need_the_test_flag() {
         let path = std::env::temp_dir().join(format!("shackpatch-flag-{}.json", std::process::id()));
-        std::fs::write(&path, r#"{"boards":[],"test":{"pretend_outputs":["Speakers"]}}"#).unwrap();
+        std::fs::write(&path, r#"{"boards":[],"test":{"pretend_outputs":["Speakers"],"code":"111111"}}"#).unwrap();
         assert!(Config::load(&path, None, true).0.test.is_some());
         assert!(Config::load(&path, None, false).0.test.is_none());
         std::fs::remove_file(&path).unwrap();

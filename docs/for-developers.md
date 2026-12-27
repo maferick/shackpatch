@@ -6,7 +6,9 @@ How it works inside, how to build it, and the test commands. You do not need any
 
 Sound travels as uncompressed 16-bit, 48 kHz mono over UDP, about 800 kbit/s per line, so digital
 modes are not touched by a lossy codec. The same port carries small control messages: each PC tells
-the other twice a second its name and which lines it offers, with their names and colours.
+the others twice a second its name and which lines it offers, with their names and colours. Both
+travel encrypted, in one session per member of the station. [Security](security.md) has the details
+and the layout of the messages.
 
 Each input device is opened once, however many cords and lamps use it. The left and right halves of
 a split input therefore stay in step at the source.
@@ -18,14 +20,19 @@ instead.
 
     src/core/   the engine; touches no sound card, socket or clock, so it can be tested in
                 simulated time: packet, packetizer, seq, arrival, jitter, drift, resample, engine,
-                control (messages between PCs), link (finding and following the other PC)
-    src/app/    board (what is wanted), patching (makes it run), station (one stream per input),
+                wire (what a datagram is), secure (sessions between members), pairing (joining
+                with a code), control (messages between members), link (the members, and which
+                one is on the board)
+    src/app/    board (what is wanted), patching (makes it run), taps (one stream per input),
                 transmit (the safe and armed gate), cables (which devices are one
-                virtual cable, and who uses it), stalls (how late the audio threads run), net, devices, input, config,
+                virtual cable, and who uses it), stalls (how late the audio threads run),
+                secret (the station key in the settings), net, devices, input, config,
                 firewall, autostart, and the send and recv commands
     src/gui/    the window: panel (the board), rows (what is on it and what it says), details
-                (the small panels), cables (what it says about them), settings, theme, script
-    tools/      analyse_wav.py checks a recorded tone; bad_network.py loses and delays packets
+                (the small panels), cables (what it says about them), station (pairing),
+                settings, theme, script
+    tools/      release.ps1 builds the program to give away; analyse_wav.py checks a recorded tone;
+                bad_network.py loses and delays packets; outsider.rs attacks two running copies
 
 The audio threads run with raised priority, and the one that receives never waits for a lock that
 the window or the housekeeping holds. The window draws itself only when something on it changes, at
@@ -37,8 +44,15 @@ test script prints frames per second, processor use and how late each audio thre
 
 Needs Rust and the Visual Studio C++ build tools.
 
-    cargo build --release
     cargo test
+    cargo build --release
+
+For a program to give away, use this instead. It leaves the names of your own folders out of the
+program, checks that, puts it in `dist` and prints the SHA-256:
+
+    powershell -File tools\release.ps1
+
+(Cargo's own setting for this, `trim-paths`, is not in the stable version yet.)
 
 If linking fails with `LNK1104: cannot open file`, the folder path is too long for the Microsoft
 linker (260 characters). Move the project or set `CARGO_TARGET_DIR` to a short path.
@@ -49,10 +63,13 @@ The same program has commands for a terminal:
 
     shackpatch devices
     shackpatch cables
-    shackpatch recv --listen 0.0.0.0:47000 --sink "Speakers"
-    shackpatch send --to 192.168.1.20:47000 --source tone:1000 --gain-db -30
+    shackpatch recv --listen 127.0.0.1:47000 --sink "Speakers"
+    shackpatch send --to 127.0.0.1:47000 --source tone:1000 --gain-db -30
 
 `cables` shows which devices belong together as a cable, and which programs have a device open.
+
+`send` and `recv` test the sound engine alone, without a station and so without protection. That is
+why they only accept addresses on this PC.
 
 `--source` is a device, `loopback:<playback device>` or `tone:<Hz>`. `--sink` is a device,
 `wav:<file>` or `null`. See `shackpatch send --help` and `shackpatch recv --help`. The receiver prints
@@ -75,12 +92,20 @@ get stand-in devices. Those come from a `test` section in the settings file:
       "record_to": "C:/some/folder"
     }
 
+`"code": "123456"` in the same section makes **Add a PC** show that code instead of a random one, and
+`code_lasts_s` sets how long it works. Like the rest of the section, both are ignored without
+`--test`.
+
 With stand-ins no real device is opened. `pretend_programs` are programs that have a device open,
 `pretend_default` is Windows' default output. `in_front` (true or false) sets how lively the lamps are. The buttons that open a web page or Windows' settings
 only print what they would open. `record_to` saves what reaches each output. With `--test`,
 `--script <file>` operates the window with simulated clicks; the steps are listed in
 `src/gui/script.rs`. A step that fails ends the run with exit code 1 and a `.log` file next to the
 script.
+
+`cargo run --example outsider` plays an attacker without the station key against running copies on this
+PC. The top of `tools/outsider.rs` lists what it can do. `report` prints how many datagrams a copy
+refused.
 
 ## Licences of what is built in
 

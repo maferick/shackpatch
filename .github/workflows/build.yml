@@ -18,9 +18,9 @@ jobs:
       - name: Test
         run: cargo test --release
       - name: Build
-        run: cargo build --release
+        run: powershell -File tools/release.ps1
       - uses: actions/upload-artifact@v4
         with:
           name: shackpatch-windows
-          path: target/release/shackpatch.exe
+          path: dist/shackpatch.exe
           if-no-files-found: error

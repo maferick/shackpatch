@@ -1,6 +1,6 @@
 //! Makes the running audio match the wanted patches.
 //!
-//! All cords from one input device share its one capture stream, see `station`. Every cord into an
+//! All cords from one input device share its one capture stream, see `taps`. Every cord into an
 //! output opens its own playback stream, and Windows mixes them.
 //!
 //! * device -> other PC: capture, a pump thread, packets on the network
@@ -28,7 +28,7 @@ use super::devices::{Health, Kind, find_exact, names};
 use super::input::{ChannelSwitch, Input};
 use super::net::Feed;
 use super::recv::run_clocked;
-use super::station::{Key, Stations, Tap};
+use super::taps::{Key, OpenInputs, Tap};
 use super::transmit::Gated;
 use super::stalls::Stalls;
 use super::{now_ns, use_audio_priority};
@@ -181,10 +181,10 @@ impl Drop for Running {
 }
 
 impl Running {
-    fn start(board: &Arc<Board>, patch: &Patch, config: &Config, stations: &Stations) -> Result<Running> {
+    fn start(board: &Arc<Board>, patch: &Patch, config: &Config, inputs: &OpenInputs) -> Result<Running> {
         let (settings, buffer_ms) = (config.settings_for(&patch.from), config.buffer_ms);
         let from = match Key::of(&patch.from) {
-            Some(k) => Some(From::Device(stations.tap(&k)?)),
+            Some(k) => Some(From::Device(inputs.tap(&k)?)),
             None if patch.from == Source::Tone => Some(From::Tone(Input::tone(1000.0, 0.0))),
             None => None,
         };
@@ -369,7 +369,9 @@ pub fn segments(db: f32) -> usize {
 fn visible(board: &Board) -> u64 {
     let mut h = DefaultHasher::new();
     let link = board.link_view();
-    format!("{:?} {:?} {:?}", link.status, link.lines, link.found.iter().map(|f| &f.name).collect::<Vec<_>>()).hash(&mut h);
+    let found: Vec<_> = link.found.iter().map(|f| (&f.name, f.adding, f.age)).collect();
+    let members: Vec<_> = link.members.iter().map(|m| (&m.name, m.status)).collect();
+    format!("{:?} {:?} {found:?} {members:?}", link.status, link.lines).hash(&mut h);
     (!board.notices.lock().unwrap().is_empty()).hash(&mut h);
     let seen = board.seen.lock().unwrap();
     for (s, db) in &seen.levels {
@@ -388,7 +390,7 @@ pub fn run(board: &Arc<Board>) {
     let mut failed: BTreeMap<Patch, (Instant, String)> = BTreeMap::new();
     let mut heard: BTreeMap<Dest, Instant> = BTreeMap::new();
     let mut drops: Vec<Instant> = vec![];
-    let mut stations = Stations::default();
+    let mut inputs = OpenInputs::default();
     let mut shown = 0;
     let mut scanned: Option<Instant> = None;
     let mut last_save = Instant::now();
@@ -434,14 +436,14 @@ pub fn run(board: &Arc<Board>) {
         listening.retain(|s| is_there(s, &captures, &playbacks));
         let can_run = patches.iter().filter(|p| blocked(p, board, &captures, &playbacks).is_none());
         listening.extend(can_run.map(|p| p.from.clone()));
-        stations.keep(&listening.iter().filter_map(Key::of).collect(), config.test.as_ref());
+        inputs.keep(&listening.iter().filter_map(Key::of).collect(), config.test.as_ref());
 
         let mut views = BTreeMap::new();
         for patch in patches {
             let reason = blocked(patch, board, &captures, &playbacks);
             let resting = failed.get(patch).is_some_and(|(at, _)| at.elapsed() < RETRY);
             if reason.is_none() && !resting && !running.contains_key(patch) {
-                match Running::start(board, patch, &config, &stations) {
+                match Running::start(board, patch, &config, &inputs) {
                     Ok(r) => {
                         failed.remove(patch);
                         running.insert(patch.clone(), r);
@@ -485,7 +487,7 @@ pub fn run(board: &Arc<Board>) {
             }
         }
 
-        let measured = stations.levels();
+        let measured = inputs.levels();
         let mut levels: BTreeMap<Source, f32> = BTreeMap::new();
         for s in listening {
             if let Some(m) = Key::of(&s).and_then(|k| measured.get(&k)) {
@@ -511,7 +513,7 @@ pub fn run(board: &Arc<Board>) {
             seen.patches = views;
             seen.levels = levels;
             seen.drops = drops.len();
-            seen.mono.extend(stations.mono().cloned());
+            seen.mono.extend(inputs.mono().cloned());
         }
         let look = visible(board);
         if look != shown {

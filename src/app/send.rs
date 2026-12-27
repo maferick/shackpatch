@@ -1,7 +1,7 @@
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use shackpatch::packet::{MAX_PACKET, Packet};
 use shackpatch::packetizer::Packetizer;
 
@@ -33,7 +33,8 @@ pub fn run(args: SendArgs) -> Result<()> {
         .with_context(|| format!("cannot resolve \"{}\" (expected HOST:PORT)", args.to))?
         .min_by_key(|a| a.is_ipv6())
         .context("address resolved to nothing")?;
-    let socket = UdpSocket::bind(if to.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" })?;
+    ensure!(to.ip().is_loopback(), "send has no protection, so it only sends to 127.0.0.1. Use the window between PCs");
+    let socket = UdpSocket::bind((to.ip(), 0))?;
 
     let stream_id = config::random() as u32;
     let mut packetizer = Packetizer::new(stream_id, args.frame_ms as usize * 48, args.gain_db);

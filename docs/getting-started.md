@@ -5,13 +5,17 @@ From two PCs with nothing set up to sound going across.
 ## Set it up
 
 1. Download `shackpatch.exe` from the [Releases page](https://github.com/maferick/shackpatch/releases) and copy it to both PCs, for example into `Documents\shackpatch`.
-   There is nothing to install. Use the same version on both.
+   There is nothing to install. Use the same version on both: 0.2 cannot talk to 0.1.
 2. Double-click it on both PCs. Windows may warn that it does not know the program, or ask whether
    ShackPatch may use the network: allow it on **private** networks. If a bar in the window says
    that Windows Firewall is keeping the other PC out, click **Allow ShackPatch on this network** and
    agree to the Windows question. Do this on both PCs.
-3. After a few seconds the strip says "Found (the other PC) on your network". Click
-   **Link the two PCs**. Once is enough, on either PC.
+3. Pair the PCs. You do this once:
+   - On one PC, click **Start a station** and give it a name, your call sign for example.
+   - Click **Add a PC** there. It shows a code of six digits.
+   - The other PC notices and asks for the code. Type it and click **Join**.
+
+   From then on they link by themselves, and no other PC on the network can get in.
 4. The first time, every input and output is listed. **Pin** the ones you use, and click a row to
    give it your own name. **Show sound levels** makes the lamps move, to find out which input is
    which. Then click **Done**: the rest folds away under "more inputs" and "more outputs".
@@ -23,6 +27,8 @@ To send the radio's sound to the other PC: on the radio PC, plug the radio's inp
 (other PC)**. It appears on the other PC on the left of the strip, with the same name and colour.
 Plug it into the output your program listens to. Do it again with **Send another** for a second
 signal.
+
+![The PC that shows a code](images/pairing-code.png)
 
 ![The first start: every device has a Pin button](images/first-start.png)
 
@@ -53,6 +59,8 @@ pins, loudness and the transmitter mark are the same on all boards.
 Everything except "armed" is remembered in `shackpatch.json` next to the program. If you used an
 earlier version, your cords become the board "Default", and the old file is kept as
 `shackpatch.before-boards.json`.
+
+Coming from 0.1, you have to pair the PCs once. Your boards, names and pins stay.
 
 ---
 

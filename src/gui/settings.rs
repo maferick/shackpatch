@@ -3,11 +3,9 @@
 use std::net::ToSocketAddrs;
 
 use eframe::egui::{self, RichText, TextEdit, Ui};
-use shackpatch::link::Status;
 
 use super::theme::*;
-use super::rows::Mood;
-use super::{Snapshot, Window, link_button};
+use super::{Snapshot, Window};
 use crate::app::autostart;
 use crate::app::config::{DEFAULT_PORT, Look, computer_name};
 use crate::app::firewall::Verdict;
@@ -28,7 +26,7 @@ fn title(ui: &mut Ui, text: &str) {
     ui.label(RichText::new(text).font(strong(15.0)));
 }
 
-fn note(ui: &mut Ui, text: &str) {
+pub fn note(ui: &mut Ui, text: &str) {
     ui.label(RichText::new(text).font(body(13.0)).color(pal(ui.ctx()).muted));
 }
 
@@ -43,7 +41,8 @@ impl Window {
         self.draft.loaded = false;
     }
 
-    pub fn settings(&mut self, ui: &mut Ui, s: &Snapshot) {
+    /// `beside`: the board shows next to it.
+    pub fn settings(&mut self, ui: &mut Ui, s: &Snapshot, beside: bool) {
         if !self.draft.loaded {
             self.draft = Draft {
                 name: s.config.display_name(),
@@ -89,8 +88,11 @@ impl Window {
                 set_look(ui.ctx(), look);
             }
 
-            title(ui, "The other PC");
-            self.other_pc(ui, s);
+            title(ui, "Station");
+            self.station_settings(ui, s, beside);
+            for text in s.misfits() {
+                note(ui, &text);
+            }
 
             title(ui, "Cables on this PC");
             self.cable_overview(ui, s);
@@ -113,42 +115,6 @@ impl Window {
                 .show(ui, |ui| self.advanced(ui, s));
             self.mark("advanced", r.header_response.rect);
         });
-    }
-
-    fn other_pc(&mut self, ui: &mut Ui, s: &Snapshot) {
-        let chosen = s.link.peer.as_ref().and_then(|p| p.id.as_deref());
-        if s.link.peer.is_some() {
-            let (text, mood) = s.line_text();
-            let text = if mood == Mood::Good { format!("Linked to {}", s.peer_name()) } else { text };
-            let c = pal(ui.ctx());
-            ui.colored_label(if mood == Mood::Good { c.good_text } else { c.warn_text }, text);
-            ui.horizontal(|ui| {
-                let r = ui.button("Unlink");
-                self.mark("unlink", r.rect);
-                if r.clicked() {
-                    self.board.choose_peer(None);
-                }
-            });
-        }
-        let others: Vec<_> = s.link.found.iter().filter(|f| Some(f.id.as_str()) != chosen).collect();
-        if others.is_empty() {
-            if s.link.status != Status::Linked {
-                note(ui, "Start ShackPatch on the other PC. It shows up here by itself when both are on the same network.");
-            }
-            return;
-        }
-        note(ui, "Found on your network:");
-        for f in others {
-            ui.horizontal(|ui| {
-                let r = ui.button("Link");
-                self.mark(&format!("link:{}", f.name), r.rect);
-                r.clone().on_hover_text(f.addr.to_string());
-                if r.clicked() {
-                    link_button(&self.board, f);
-                }
-                ui.add(egui::Label::new(&f.name).truncate());
-            });
-        }
     }
 
     fn firewall(&mut self, ui: &mut Ui, s: &Snapshot) {
@@ -208,7 +174,7 @@ impl Window {
         }
 
         ui.add_space(6.0);
-        ui.label("Address of the other PC, if it is not found by itself");
+        ui.label("Address of another PC, if it is not found by itself");
         ui.horizontal(|ui| {
             let edit = TextEdit::singleline(&mut self.draft.address).hint_text("192.168.1.20").desired_width(170.0);
             let r = ui.add(edit);
@@ -229,7 +195,8 @@ impl Window {
         let found = with_port.to_socket_addrs().ok().and_then(|mut a| a.find(|a| a.is_ipv4()));
         match found {
             Some(a) if !text.is_empty() => {
-                self.board.choose_address(a);
+                *self.board.look_at.lock().unwrap() = Some(a);
+                self.say(&format!("Looking for ShackPatch at {a}."));
                 self.draft.address.clear();
             }
             _ => self.say("That is not an address this PC can find."),

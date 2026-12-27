@@ -56,15 +56,15 @@ enum Command {
     Devices,
     /// Show which virtual cables are found, and which programs have a device open.
     Cables,
-    /// Capture audio and send it to another PC.
+    /// Capture audio and send it to `recv`. Unprotected, so only within this PC.
     Send(SendArgs),
-    /// Receive audio and play it.
+    /// Receive audio from `send` and play it. Unprotected, so only within this PC.
     Recv(RecvArgs),
 }
 
 #[derive(Args)]
 pub struct SendArgs {
-    /// Receiving PC, as HOST:PORT.
+    /// Where `recv` listens, for example 127.0.0.1:47000.
     #[arg(long)]
     pub to: String,
     /// Capture device (index or part of its name), loopback:<playback device>, or tone:<Hz>.
@@ -88,7 +88,7 @@ const MAX_FRAME_MS: i64 = (MAX_SAMPLES / 48) as i64;
 
 #[derive(Args)]
 pub struct RecvArgs {
-    /// Local address and UDP port, for example 0.0.0.0:47000.
+    /// Local address and UDP port, for example 127.0.0.1:47000.
     #[arg(long)]
     pub listen: String,
     /// Playback device (index or part of its name), wav:<path>, or null.

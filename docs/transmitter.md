@@ -9,7 +9,7 @@ on it, which then turns to **Transmit, armed**. It goes back to safe when:
 
 - ShackPatch starts, or you change to another board;
 - its cord is pulled, or another one is plugged in;
-- the other PC closes ShackPatch or is unlinked, or no sound arrives for ten seconds;
+- the other PC closes ShackPatch or leaves the station, or no sound arrives for ten seconds;
 - the device is unplugged.
 
 This guards against sound you did not mean to send. It does not key the transmitter or stop it from

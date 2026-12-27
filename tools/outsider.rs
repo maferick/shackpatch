@@ -1,0 +1,265 @@
+//! Plays somebody on the network who does not have the station key, against running copies of
+//! ShackPatch on this PC. Nothing it does may link, make a line appear or let sound through; the
+//! copies' own reports (`report` in a test script) show whether that is so.
+//!
+//! ```text
+//! outsider relay <port> <a> <tape> <seconds> [spoil]   stand between two PCs: whoever sends to
+//!                          <port> reaches <a> and the other way round. Records everything. With
+//!                          "spoil", every 5th datagram gets a changed bit and each goes out twice
+//! outsider replay <tape> <a> <b>    play a recording again, to both
+//! outsider forge <tape> <a>         invented messages of every kind, with ids and session numbers
+//!                                   taken from the recording
+//! outsider guess <a> <code>...      try these codes one after the other
+//! ```
+//!
+//! Only addresses on this PC are accepted.
+
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::net::{SocketAddr, UdpSocket};
+use std::time::{Duration, Instant};
+
+use shackpatch::control::{Line, Message, SOUND};
+use shackpatch::link::{Event, Link, seal};
+use shackpatch::packetizer::Packetizer;
+use shackpatch::pairing::{Join, SavedMember};
+use shackpatch::packet::MAX_PACKET;
+use shackpatch::secure::StationKey;
+use shackpatch::wire::{self, Age, Beacon, Datagram, HEAD, Kind};
+
+type Tape = Vec<(bool, Vec<u8>)>;
+
+fn here(s: &str) -> SocketAddr {
+    let a: SocketAddr = s.parse().expect("an address like 127.0.0.1:47000");
+    assert!(a.ip().is_loopback(), "this tool only works on this PC");
+    a
+}
+
+fn socket(port: u16) -> UdpSocket {
+    let s = UdpSocket::bind(("127.0.0.1", port)).expect("a free port");
+    s.set_read_timeout(Some(Duration::from_millis(5))).unwrap();
+    s
+}
+
+/// Errors on Windows also mean that an earlier datagram found nobody.
+fn receive(s: &UdpSocket) -> Option<(Vec<u8>, SocketAddr)> {
+    let mut buf = vec![0; 65_536];
+    let (n, from) = s.recv_from(&mut buf).ok()?;
+    buf.truncate(n);
+    Some((buf, from))
+}
+
+fn load(path: &str) -> Tape {
+    let (bytes, mut tape) = (std::fs::read(path).expect("a tape"), vec![]);
+    let mut rest = &bytes[..];
+    while let [to_a, a, b, more @ ..] = rest {
+        // The end is missing while it is still being recorded.
+        let Some((d, next)) = more.split_at_checked(u16::from_le_bytes([*a, *b]) as usize) else { break };
+        tape.push((*to_a == 1, d.to_vec()));
+        rest = next;
+    }
+    tape
+}
+
+fn count(tape: &Tape) -> String {
+    let n = |f: fn(&Datagram) -> bool| tape.iter().filter(|(_, d)| f(&wire::read(d))).count();
+    format!(
+        "{} sealed, {} session starts and answers, {} beacons, {} about joining",
+        n(|d| matches!(d, Datagram::Message(Kind::Sealed, _))),
+        n(|d| matches!(d, Datagram::Message(Kind::Start | Kind::Answer, _))),
+        n(|d| matches!(d, Datagram::Beacon(..))),
+        n(|d| matches!(d, Datagram::Message(Kind::PairAsk | Kind::PairAnswer | Kind::PairProve | Kind::PairWelcome, _))),
+    )
+}
+
+fn relay(port: u16, a: SocketAddr, path: &str, seconds: u64, spoil: bool) {
+    let (front, back) = (socket(port), socket(port + 1));
+    front.set_nonblocking(true).unwrap();
+    back.set_nonblocking(true).unwrap();
+    let mut file = BufWriter::new(File::create(path).expect("a place for the tape"));
+    let (mut b, mut n) = (None, 0u64);
+    let start = Instant::now();
+    let mut pass = |to_a: bool, d: Vec<u8>, out: &UdpSocket, to: SocketAddr| {
+        n += 1;
+        if spoil && n.is_multiple_of(5) {
+            let mut bad = d.clone();
+            let i = n as usize * 7 % bad.len();
+            bad[i] ^= 1 << (n / 5 % 8);
+            let _ = out.send_to(&bad, to);
+        } else {
+            for _ in 0..if spoil { 2 } else { 1 } {
+                let _ = out.send_to(&d, to);
+            }
+        }
+        file.write_all(&[to_a as u8]).unwrap();
+        file.write_all(&(d.len() as u16).to_le_bytes()).unwrap();
+        file.write_all(&d).unwrap();
+    };
+    while start.elapsed().as_secs() < seconds {
+        let (from_b, from_a) = (receive(&front), receive(&back));
+        if from_b.is_none() && from_a.is_none() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // a looks for other PCs on this port too, and is not b.
+        if let Some((d, from)) = from_b.filter(|(_, from)| *from != a) {
+            b = Some(from);
+            pass(true, d, &back, a);
+        }
+        if let (Some((d, _)), Some(b)) = (from_a, b) {
+            pass(false, d, &front, b);
+        }
+    }
+    file.flush().unwrap();
+    println!("relayed and recorded: {}", count(&load(path)));
+}
+
+/// Sends, a little apart so that nothing is lost in a full buffer, and counts the answers.
+fn send(s: &UdpSocket, to: SocketAddr, all: impl IntoIterator<Item = Vec<u8>>, answers: &mut Vec<Vec<u8>>) -> usize {
+    let mut n = 0;
+    for d in all {
+        s.send_to(&d, to).unwrap();
+        n += 1;
+        if n % 10 == 0 {
+            answers.extend(receive(s).map(|r| r.0));
+        }
+    }
+    answers.extend(std::iter::from_fn(|| receive(s)).map(|r| r.0));
+    n
+}
+
+fn replay(tape: Tape, a: SocketAddr, b: SocketAddr) {
+    println!("on the tape: {}", count(&tape));
+    let s = socket(0);
+    for (name, to, side) in [("a", a, true), ("b", b, false)] {
+        let mut answers = vec![];
+        let n = send(&s, to, tape.iter().filter(|(to_a, _)| *to_a == side).map(|t| t.1.clone()), &mut answers);
+        let answers: Tape = answers.into_iter().map(|d| (true, d)).collect();
+        println!("replayed {n} to {name}; answers: {}", count(&answers));
+    }
+}
+
+fn loud(stream: u32) -> Vec<u8> {
+    let (mut z, mut out) = (Packetizer::new(stream, 480, 0.0), vec![]);
+    for i in 0..480 {
+        z.push(if i / 24 % 2 == 0 { 0.99 } else { -0.99 }, |p| {
+            let mut b = [0; MAX_PACKET];
+            let n = p.encode(&mut b);
+            out = b[..n].to_vec();
+        });
+    }
+    out
+}
+
+fn forge(tape: Tape, a: SocketAddr) {
+    let s = socket(0);
+    let sealed: Vec<&Vec<u8>> = tape
+        .iter()
+        .filter(|(to_a, d)| *to_a && matches!(wire::read(d), Datagram::Message(Kind::Sealed, _)))
+        .map(|t| &t.1)
+        .collect();
+    let beacon = |to_a: bool| {
+        tape.iter().filter(|t| t.0 == to_a).find_map(|(_, d)| match wire::read(d) {
+            Datagram::Beacon(b, _) => Some(b),
+            _ => None,
+        })
+    };
+    let (them, victim) = (beacon(true).expect("a beacon"), beacon(false).expect("a beacon"));
+    let said = |what: &str, all: Vec<Vec<u8>>| {
+        let mut answers = vec![];
+        let n = send(&s, a, all, &mut answers);
+        let kinds: Vec<_> = answers.iter().map(|d| match wire::read(d) {
+            Datagram::Beacon(..) => "beacon".into(),
+            Datagram::Message(k, _) => format!("{k:?}"),
+            Datagram::Foreign => "?".into(),
+        }).collect();
+        println!("{what}: sent {n}, answers {kinds:?}");
+    };
+    let old = format!(r#"{{"type":"hello","id":"{0}","name":"{1}","hears":"{2}","lines":[{{"label":"Evil","stream":7}}]}}"#, them.id, them.name, victim.id);
+    said("hello and sound of version 0.1", (0..50).flat_map(|_| [[b"SHKC\x01", old.as_bytes()].concat(), loud(7)]).collect());
+    said("beacon with a member's id", vec![Beacon { name: "EVIL".into(), reply: false, adding: true, ..them.clone() }.encode()]);
+    let last = sealed.last().expect("a sealed datagram");
+    let with = |counter: u64, body: &[u8]| {
+        let mut d = last[..HEAD + 4].to_vec();
+        d.extend(counter.to_le_bytes());
+        d.extend(body);
+        d
+    };
+    let far = u64::MAX - 1000;
+    said("sound in the session, not sealed", (0..200).map(|i| with(far + i, &[&[SOUND], &loud(7)[..]].concat())).collect());
+    said("real sound under later counters", sealed.iter().rev().take(200).enumerate().map(|(i, d)| with(1_000_000 + i as u64, &d[HEAD + 12..])).collect());
+    said("real sound, one bit changed, new counter", sealed.iter().rev().take(200).enumerate().map(|(i, d)| {
+        let mut d = with(2_000_000 + i as u64, &d[HEAD + 12..]);
+        let n = d.len();
+        d[HEAD + 12 + i * 31 % (n - HEAD - 12)] ^= 4;
+        d
+    }).collect());
+
+    // A complete member of another station that calls itself what the real one is called.
+    let mut link = Link::new(them.id.clone(), them.name.clone());
+    link.enter(StationKey::new_random(), vec![SavedMember { id: victim.id.clone(), name: String::new(), address: Some(a) }], None);
+    let greetings = (0..20).flat_map(|i| link.tick(i * 10_000_000_000)).map(|g| g.1).collect();
+    said("session starts with another key", greetings);
+    // And one that made a session with itself under its own key, and sends through that.
+    let mut twin = Link::new(victim.id.clone(), String::new());
+    twin.enter(link.key().unwrap().clone(), vec![], None);
+    let start = link.tick(1_000_000_000_000).remove(0).1;
+    if let Some(Event::Send(_, answer)) = twin.on_greeting(Kind::Start, &start[HEAD..], a, 0).pop() {
+        link.on_greeting(Kind::Answer, &answer[HEAD..], a, 0);
+        let hello = Message::Hello { name: "EVIL".into(), hears: true, shows: true, lines: vec![Line { label: "Evil".into(), stream: 7, ..Line::default() }], resting: vec![] };
+        let session = &link.sessions()[0];
+        said("sealed with another key", (0..50).map(|_| {
+            let mut d = seal(session, &hello).unwrap();
+            d[HEAD..HEAD + 4].copy_from_slice(&last[HEAD..HEAD + 4]);
+            d
+        }).collect());
+    }
+    said("noise", (0..2000u32).map(|i| {
+        let mut d = wire::head([Kind::Start, Kind::Answer, Kind::Sealed, Kind::PairAsk, Kind::PairProve, Kind::PairWelcome][i as usize % 6]).to_vec();
+        d.extend((0..i % 300).map(|k| ((k * i) >> 3) as u8));
+        d
+    }).collect());
+}
+
+fn guess(a: SocketAddr, codes: &[String]) {
+    let s = socket(0);
+    s.send_to(&Beacon { id: "outsider".into(), name: "OUTSIDER".into(), reply: false, adding: false }.encode(), a).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    let id = std::iter::from_fn(|| receive(&s)).find_map(|(d, _)| match wire::read(&d) {
+        Datagram::Beacon(b, Age::Same) => Some(b.id),
+        _ => None,
+    });
+    let id = id.expect("an answer to our beacon");
+    let start = Instant::now();
+    let now = || start.elapsed().as_nanos() as u64;
+    for code in codes {
+        let mut j = Join::new(code, "outsider", "OUTSIDER", &id, a, now());
+        let result = loop {
+            match j.tick(now()) {
+                Ok(Some(d)) => drop(s.send_to(&d, a)),
+                Ok(None) => {}
+                Err(e) => break format!("{e:?}"),
+            }
+            if let Some((d, _)) = receive(&s)
+                && let Datagram::Message(k, body) = wire::read(&d)
+                && let Some(r) = j.on_message(k, body)
+            {
+                break r.map_or_else(|e| format!("{e:?}"), |w| format!("GOT THE KEY of {}", w.station));
+            }
+        };
+        println!("code {code}: {result}");
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    match words[..] {
+        ["relay", port, a, tape, seconds, ref more @ ..] => {
+            relay(port.parse().unwrap(), here(a), tape, seconds.parse().unwrap(), more == ["spoil"]);
+        }
+        ["replay", tape, a, b] => replay(load(tape), here(a), here(b)),
+        ["forge", tape, a] => forge(load(tape), here(a)),
+        ["guess", a, ..] => guess(here(a), &args[2..]),
+        _ => eprintln!("see the top of tools/outsider.rs for how to use this"),
+    }
+}

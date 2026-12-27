@@ -1,236 +1,370 @@
-//! The link between two PCs: who is on the network, which one is chosen, whether both sides hear
-//! each other, and which lines the other side offers. Pure bookkeeping; the caller owns the
-//! socket and passes the time in.
+//! The station as seen from this PC: its members, a protected session with each of them, which one
+//! is on the board as "the other PC", and who else is seen nearby. The caller owns the socket and
+//! passes the time in.
+//!
+//! A member is known by its id, and only by what arrives through a session. Beacons, which anyone
+//! can forge, fill the list of PCs seen nearby and nothing else. The one use made of that list is
+//! that a member which moved to another address is also greeted there, with a message that only a
+//! holder of the station key can answer.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::sync::Arc;
 
-use crate::control::{Line, Message, REVISION};
+use crate::control::{Goodbye, Line, Message};
+use crate::pairing::SavedMember;
+use crate::secure::{OVERHEAD, Session, Sessions, StationKey};
+use crate::wire::{Age, Beacon, Kind};
 
 const LOST_AFTER_NS: u64 = 3_000_000_000;
 const FORGET_AFTER_NS: u64 = 25_000_000_000;
+const GREET_EVERY_NS: u64 = 2_000_000_000;
+/// A linking takes a moment; before this there is no reason to worry anybody.
+const PATIENCE_NS: u64 = 5_000_000_000;
+const MAX_FOUND: usize = 64;
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct Peer {
-    /// Unknown for an address typed by hand until that PC answers.
-    pub id: Option<String>,
-    pub name: Option<String>,
-    pub addr: SocketAddr,
-}
-
+/// A PC seen nearby. Nothing here is certain.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Found {
     pub id: String,
     pub name: String,
     pub addr: SocketAddr,
+    pub age: Age,
+    pub adding: bool,
+    first_ns: u64,
     last_ns: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
+    /// There is no other member.
     NoPeer,
-    /// Nothing heard from the chosen PC.
+    /// Nothing heard from that PC.
     Looking,
-    /// The chosen PC is running but is not linked to this one.
-    NotLinkedBack,
+    /// A PC with that id is on, but it does not answer to this station's key.
+    OtherKey,
     /// It talks to this PC but reports hearing nothing back.
     CannotHearUs,
+    /// It is linked, but has another member on its board.
+    ShowsAnother,
     Linked,
 }
 
 #[derive(Debug, PartialEq)]
 pub enum Event {
-    /// Send this straight back to where the message came from.
-    Reply(Message),
-    /// The chosen peer is new, or its name or address changed; worth saving.
-    PeerChanged,
-    /// The other side pulled these lines on purpose.
+    Send(SocketAddr, Vec<u8>),
+    /// The members or their names or addresses changed; worth saving.
+    Changed,
+    /// The PC on the board pulled these lines on purpose.
     LinesPulled(Vec<String>),
-    /// The chosen PC closed ShackPatch or unlinked.
-    Left,
+    /// The PC on the board closed ShackPatch, or is no longer with us.
+    Gone,
+    /// This member left the station.
+    MemberLeft(String),
+    /// This member has a new station key.
+    NewKey(String),
+}
+
+#[derive(Default)]
+struct Member {
+    name: String,
+    addr: Option<SocketAddr>,
+    greeted_ns: Option<u64>,
+    /// When it last greeted us with the right key.
+    knocked_ns: Option<u64>,
+    hello_ns: Option<u64>,
+    hears_us: bool,
+    shows_us: bool,
+    lines: Vec<Line>,
+    /// Labels it still has on one of its boards, but not on the one in use.
+    resting: Vec<String>,
 }
 
 pub struct Link {
     pub id: String,
     pub name: String,
-    /// With no peer chosen, link to the first PC that chooses this one.
-    pub auto_accept: bool,
-    peer: Option<Peer>,
+    sessions: Option<Sessions>,
+    members: BTreeMap<String, Member>,
+    /// The member on the board.
+    other: Option<String>,
     found: BTreeMap<String, Found>,
-    hello_ns: Option<u64>,
-    alive_ns: Option<u64>,
-    hears_us: bool,
-    lines: Vec<Line>,
-    /// Labels the other PC still has on one of its boards, but not on the one in use.
-    resting: Vec<String>,
+    /// A hello is due now, because something is new.
+    pub hurry: bool,
+}
+
+fn fresh(at: Option<u64>, now: u64, for_ns: u64) -> bool {
+    at.is_some_and(|t| now.saturating_sub(t) < for_ns)
+}
+
+pub fn seal(session: &Session, m: &Message) -> Option<Vec<u8>> {
+    let plain = m.encode();
+    let mut out = vec![0; plain.len() + OVERHEAD];
+    session.seal(&plain, &mut out)?;
+    Some(out)
 }
 
 impl Link {
-    pub fn new(id: String, name: String, peer: Option<Peer>, auto_accept: bool) -> Self {
+    pub fn new(id: String, name: String) -> Self {
         Link {
             id,
             name,
-            auto_accept,
-            peer,
+            sessions: None,
+            members: BTreeMap::new(),
+            other: None,
             found: BTreeMap::new(),
-            hello_ns: None,
-            alive_ns: None,
-            hears_us: false,
-            lines: vec![],
-            resting: vec![],
+            hurry: false,
         }
     }
 
-    pub fn peer(&self) -> Option<&Peer> {
-        self.peer.as_ref()
+    /// Becomes a member of the station with this key, in place of any other. `other` is the member
+    /// to have on the board.
+    pub fn enter(&mut self, key: StationKey, members: Vec<SavedMember>, other: Option<String>) {
+        self.leave();
+        self.sessions = Some(Sessions::new(key, self.id.clone()));
+        for m in members.into_iter().filter(|m| m.id != self.id) {
+            self.members.insert(m.id, Member { name: m.name, addr: m.address, ..Member::default() });
+        }
+        self.other = other.filter(|o| self.members.contains_key(o));
+        self.choose_somebody();
     }
 
-    pub fn set_peer(&mut self, peer: Option<Peer>) {
-        self.peer = peer;
-        self.hello_ns = None;
-        self.alive_ns = None;
-        self.hears_us = false;
-        self.lines.clear();
-        self.resting.clear();
+    pub fn leave(&mut self) {
+        self.sessions = None;
+        self.members.clear();
+        self.other = None;
+    }
+
+    fn choose_somebody(&mut self) {
+        if self.other.is_none() {
+            self.other = self.members.keys().next().cloned();
+        }
+    }
+
+    pub fn key(&self) -> Option<&StationKey> {
+        self.sessions.as_ref().map(Sessions::key)
+    }
+
+    pub fn members(&self) -> Vec<SavedMember> {
+        let saved = |(id, m): (&String, &Member)| SavedMember { id: id.clone(), name: m.name.clone(), address: m.addr };
+        self.members.iter().map(saved).collect()
+    }
+
+    /// The id of the member on the board.
+    pub fn other(&self) -> Option<&String> {
+        self.other.as_ref()
+    }
+
+    pub fn set_other(&mut self, id: &str) {
+        if self.members.contains_key(id) {
+            self.other = Some(id.into());
+            self.hurry = true;
+        }
+    }
+
+    fn on_board(&self) -> Option<&Member> {
+        self.members.get(self.other.as_ref()?)
+    }
+
+    pub fn other_name(&self) -> Option<&str> {
+        self.on_board().map(|m| m.name.as_str())
     }
 
     pub fn found(&self) -> impl Iterator<Item = &Found> {
         self.found.values()
     }
 
-    fn fresh(at: Option<u64>, now: u64) -> bool {
-        at.is_some_and(|t| now.saturating_sub(t) < LOST_AFTER_NS)
+    pub fn status(&self, now: u64) -> Status {
+        self.other.as_ref().map_or(Status::NoPeer, |id| self.status_of(id, now))
     }
 
-    pub fn status(&self, now: u64) -> Status {
-        if self.peer.is_none() {
-            Status::NoPeer
-        } else if Self::fresh(self.hello_ns, now) {
-            if self.hears_us { Status::Linked } else { Status::CannotHearUs }
-        } else if Self::fresh(self.alive_ns, now) {
-            Status::NotLinkedBack
+    pub fn status_of(&self, id: &str, now: u64) -> Status {
+        let Some(m) = self.members.get(id) else { return Status::NoPeer };
+        let on = |f: &&Found| f.last_ns - f.first_ns > PATIENCE_NS && f.age == Age::Same;
+        if fresh(m.hello_ns, now, LOST_AFTER_NS) {
+            match (m.hears_us, m.shows_us) {
+                (false, _) => Status::CannotHearUs,
+                (true, false) => Status::ShowsAnother,
+                (true, true) => Status::Linked,
+            }
+        } else if fresh(m.knocked_ns, now, LOST_AFTER_NS) {
+            Status::CannotHearUs
+        } else if self.found.get(id).filter(on).is_some() {
+            Status::OtherKey
         } else {
             Status::Looking
         }
     }
 
-    /// Lines the other PC offers right now.
+    /// Lines the PC on the board offers right now.
     pub fn lines(&self, now: u64) -> &[Line] {
-        if Self::fresh(self.hello_ns, now) { &self.lines } else { &[] }
+        self.on_board().filter(|m| fresh(m.hello_ns, now, LOST_AFTER_NS)).map_or(&[], |m| &m.lines)
     }
 
     pub fn resting(&self) -> &[String] {
-        &self.resting
+        self.on_board().map_or(&[], |m| &m.resting)
     }
 
     /// The lines it last offered, also when its messages have stopped for a moment.
     pub fn last_lines(&self) -> &[Line] {
-        &self.lines
+        self.on_board().map_or(&[], |m| &m.lines)
     }
 
-    pub fn hello(&self, lines: Vec<Line>, resting: Vec<String>, now: u64) -> Message {
-        let hears = self.peer.as_ref().filter(|_| Self::fresh(self.hello_ns, now));
-        Message::Hello {
-            id: self.id.clone(),
-            name: self.name.clone(),
-            hears: hears.and_then(|p| p.id.clone()),
-            lines,
-            resting,
-            rev: REVISION,
+    /// Where sound for the PC on the board goes, while linked.
+    pub fn target(&self, now: u64) -> Option<(Arc<Session>, SocketAddr)> {
+        let id = self.other.as_ref().filter(|_| self.status(now) == Status::Linked)?;
+        Some((self.sessions.as_ref()?.current(id)?.clone(), self.members[id].addr?))
+    }
+
+    /// Every session that sound and messages may arrive through.
+    pub fn sessions(&self) -> Vec<Arc<Session>> {
+        self.sessions.as_ref().map_or(vec![], Sessions::all)
+    }
+
+    /// A hello for every member with a session. Only the one on the board gets the lines.
+    pub fn hellos(&mut self, lines: &[Line], resting: &[String], now: u64) -> Vec<(SocketAddr, Vec<u8>)> {
+        self.hurry = false;
+        let Some(sessions) = &self.sessions else { return vec![] };
+        let hello = |(id, m): (&String, &Member)| {
+            let shows = self.other.as_ref() == Some(id);
+            let message = Message::Hello {
+                name: self.name.clone(),
+                hears: fresh(m.hello_ns, now, LOST_AFTER_NS),
+                shows,
+                lines: if shows { lines.to_vec() } else { vec![] },
+                resting: if shows { resting.to_vec() } else { vec![] },
+            };
+            Some((m.addr?, seal(sessions.current(id)?, &message)?))
+        };
+        self.members.iter().filter_map(hello).collect()
+    }
+
+    /// Goodbyes to every member with a session.
+    pub fn byes(&self, why: Goodbye) -> Vec<(SocketAddr, Vec<u8>)> {
+        let Some(sessions) = &self.sessions else { return vec![] };
+        let bye = |(id, m): (&String, &Member)| Some((m.addr?, seal(sessions.current(id)?, &Message::Bye { why })?));
+        self.members.iter().filter_map(bye).collect()
+    }
+
+    pub fn beacon(&self, reply: bool, adding: bool) -> Beacon {
+        Beacon { id: self.id.clone(), name: self.name.clone(), reply, adding }
+    }
+
+    /// Forgets PCs that have been silent for a while, and greets members that are not linked.
+    pub fn tick(&mut self, now: u64) -> Vec<(SocketAddr, Vec<u8>)> {
+        self.found.retain(|_, f| now.saturating_sub(f.last_ns) < FORGET_AFTER_NS);
+        let Some(sessions) = &mut self.sessions else { return vec![] };
+        let mut out = vec![];
+        for (id, m) in &mut self.members {
+            if fresh(m.hello_ns, now, LOST_AFTER_NS) || fresh(m.greeted_ns, now, GREET_EVERY_NS) {
+                continue;
+            }
+            let nearby = self.found.get(id).map(|f| f.addr).filter(|a| Some(*a) != m.addr);
+            for to in m.addr.into_iter().chain(nearby) {
+                m.greeted_ns = Some(now);
+                out.push((to, sessions.start(id, now)));
+            }
+        }
+        out
+    }
+
+    /// Anybody's beacon. True if it wants an answer.
+    pub fn on_beacon(&mut self, b: Beacon, age: Age, from: SocketAddr, now: u64) -> bool {
+        if b.id == self.id || (self.found.len() >= MAX_FOUND && !self.found.contains_key(&b.id)) {
+            return false;
+        }
+        let answer = !b.reply && age == Age::Same;
+        let first_ns = self.found.get(&b.id).map_or(now, |f| f.first_ns);
+        let f = Found { id: b.id, name: b.name, addr: from, age, adding: b.adding, first_ns, last_ns: now };
+        self.found.insert(f.id.clone(), f);
+        answer
+    }
+
+    /// The two messages that start a session.
+    pub fn on_greeting(&mut self, kind: Kind, body: &[u8], from: SocketAddr, now: u64) -> Vec<Event> {
+        let Some(sessions) = &mut self.sessions else { return vec![] };
+        match kind {
+            Kind::Start => {
+                let Some((id, answer)) = sessions.on_start(body) else { return vec![] };
+                if let Some(m) = self.members.get_mut(&id) {
+                    m.knocked_ns = Some(now);
+                }
+                vec![Event::Send(from, answer)]
+            }
+            Kind::Answer => {
+                if let Some(m) = sessions.on_answer(body).and_then(|id| self.members.get_mut(&id)) {
+                    m.addr = Some(from);
+                    self.hurry = true;
+                }
+                vec![]
+            }
+            _ => vec![],
         }
     }
 
-    pub fn beacon(&self, reply: bool) -> Message {
-        Message::Beacon { id: self.id.clone(), name: self.name.clone(), reply }
-    }
-
-    /// Drops PCs that have been silent for a while.
-    pub fn tick(&mut self, now: u64) {
-        self.found.retain(|_, f| now.saturating_sub(f.last_ns) < FORGET_AFTER_NS);
-    }
-
-    pub fn on_message(&mut self, msg: Message, from: SocketAddr, now: u64) -> Vec<Event> {
+    /// A message that arrived through a session, so it is really from that member, and new.
+    pub fn on_message(&mut self, session: &Arc<Session>, m: Message, from: SocketAddr, now: u64) -> Vec<Event> {
         let mut events = vec![];
-        match msg {
-            Message::Beacon { id, .. } | Message::Hello { id, .. } | Message::Bye { id }
-                if id == self.id => {}
-            Message::Beacon { id, name, reply } => {
-                if !reply {
-                    events.push(Event::Reply(self.beacon(true)));
+        let id = &session.member;
+        if !self.sessions.as_mut().is_some_and(|s| s.confirm(session)) {
+            return events;
+        }
+        match m {
+            Message::Hello { name, hears, shows, lines, resting } => {
+                // Whoever has the station key is a member, also when another member let it in.
+                let new = !self.members.contains_key(id);
+                let m = self.members.entry(id.clone()).or_default();
+                if new || m.name != name || m.addr != Some(from) {
+                    (m.name, m.addr) = (name, Some(from));
+                    events.push(Event::Changed);
                 }
-                if self.is_peer(&id, from) {
-                    self.alive_ns = Some(now);
-                    // While the hellos flow they say best where the other PC is.
-                    if !Self::fresh(self.hello_ns, now) {
-                        self.learn(&id, &name, from, &mut events);
-                    }
+                if !fresh(m.hello_ns, now, LOST_AFTER_NS) {
+                    self.hurry = true;
                 }
-                self.found.insert(id.clone(), Found { id, name, addr: from, last_ns: now });
-            }
-            Message::Hello { id, name, hears, lines, resting, .. } => {
-                let found = Found { id: id.clone(), name: name.clone(), addr: from, last_ns: now };
-                self.found.insert(id.clone(), found);
-                if self.peer.is_none() && self.auto_accept {
-                    self.set_peer(Some(Peer {
-                        id: Some(id.clone()),
-                        name: Some(name.clone()),
-                        addr: from,
-                    }));
-                    events.push(Event::PeerChanged);
-                }
-                if !self.is_peer(&id, from) {
-                    // Shows the sender that this PC is on, just not linked to it.
-                    events.push(Event::Reply(self.beacon(true)));
-                    return events;
-                }
-                self.learn(&id, &name, from, &mut events);
-                self.hello_ns = Some(now);
-                self.hears_us = hears.as_ref() == Some(&self.id);
-                let pulled: Vec<String> = self
-                    .lines
-                    .iter()
-                    .map(|l| &l.label)
-                    .filter(|old| !lines.iter().any(|l| l.label == **old) && !resting.contains(old))
-                    .cloned()
-                    .collect();
-                if !pulled.is_empty() {
+                m.hello_ns = Some(now);
+                (m.hears_us, m.shows_us) = (hears, shows);
+                let kept = |old: &String| lines.iter().any(|l| l.label == *old) || resting.contains(old);
+                let pulled: Vec<String> = m.lines.iter().map(|l| &l.label).filter(|l| !kept(l)).cloned().collect();
+                (m.lines, m.resting) = (lines, resting);
+                // With another PC on its board, it offers us nothing for now.
+                if shows && !pulled.is_empty() && self.other.as_ref() == Some(id) {
                     events.push(Event::LinesPulled(pulled));
                 }
-                self.lines = lines;
-                self.resting = resting;
+                self.choose_somebody();
             }
-            Message::Bye { id } => {
-                self.found.remove(&id);
-                if self.is_peer(&id, from) {
-                    self.hello_ns = None;
-                    self.alive_ns = None;
-                    self.hears_us = false;
-                    events.push(Event::Left);
+            Message::Bye { why } => {
+                let on_board = self.other.as_ref() == Some(id);
+                if on_board {
+                    events.push(Event::Gone);
+                }
+                if let Some(m) = self.members.get_mut(id) {
+                    (m.hello_ns, m.knocked_ns, m.hears_us) = (None, None, false);
+                    // A greeting would only bounce off the closing program.
+                    m.greeted_ns = Some(now);
+                }
+                self.found.remove(id);
+                if why != Goodbye::Closing {
+                    let name = self.members.remove(id).map(|m| m.name).unwrap_or_default();
+                    if on_board {
+                        self.other = None;
+                        self.choose_somebody();
+                    }
+                    events.push(if why == Goodbye::NewKey { Event::NewKey(name) } else { Event::MemberLeft(name) });
+                    events.push(Event::Changed);
+                }
+                if let Some(s) = &mut self.sessions {
+                    s.forget(id);
                 }
             }
         }
         events
-    }
-
-    fn is_peer(&self, id: &str, from: SocketAddr) -> bool {
-        self.peer.as_ref().is_some_and(|p| match &p.id {
-            Some(known) => known == id,
-            None => p.addr == from,
-        })
-    }
-
-    fn learn(&mut self, id: &str, name: &str, addr: SocketAddr, events: &mut Vec<Event>) {
-        let now = Peer { id: Some(id.into()), name: Some(name.into()), addr };
-        if self.peer.as_ref() != Some(&now) {
-            self.peer = Some(now);
-            events.push(Event::PeerChanged);
-        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::secure::open;
+    use crate::wire::{Datagram, read};
 
     const S: u64 = 1_000_000_000;
 
@@ -238,111 +372,265 @@ mod tests {
         SocketAddr::from(([10, 0, 0, n], 47000))
     }
 
-    fn link(n: u8, peer: Option<u8>) -> Link {
-        let peer = peer.map(|p| Peer { id: None, name: None, addr: addr(p) });
-        Link::new(format!("id{n}"), format!("PC{n}"), peer, true)
-    }
-
     fn line(label: &str, stream: u32) -> Line {
         Line { label: label.into(), stream, ..Line::default() }
     }
 
-    /// Both sides exchange hellos once.
-    fn exchange(a: &mut Link, b: &mut Link, a_lines: &[Line], now: u64) -> Vec<Event> {
-        let events = b.on_message(a.hello(a_lines.to_vec(), vec![], now), addr(1), now);
-        if b.peer().is_some() {
-            a.on_message(b.hello(vec![], vec![], now), addr(2), now);
+    fn saved(n: u8) -> SavedMember {
+        SavedMember { id: format!("id{n}"), name: format!("PC{n}"), address: Some(addr(n)) }
+    }
+
+    /// A PC on a make-believe network.
+    struct Pc {
+        n: u8,
+        link: Link,
+        lines: Vec<Line>,
+        resting: Vec<String>,
+        events: Vec<Event>,
+    }
+
+    fn pc(n: u8, key: &StationKey, others: &[u8]) -> Pc {
+        let mut link = Link::new(format!("id{n}"), format!("PC{n}"));
+        link.enter(key.clone(), others.iter().map(|o| saved(*o)).collect(), None);
+        Pc { n, link, lines: vec![], resting: vec![], events: vec![] }
+    }
+
+    impl Pc {
+        fn receive(&mut self, d: &[u8], from: SocketAddr, now: u64) -> Vec<(SocketAddr, Vec<u8>)> {
+            let events = match read(d) {
+                Datagram::Beacon(b, age) => {
+                    let wants = self.link.on_beacon(b, age, from, now);
+                    return wants.then(|| (from, self.link.beacon(true, false).encode())).into_iter().collect();
+                }
+                Datagram::Message(Kind::Sealed, _) => {
+                    let (all, mut out) = (self.link.sessions(), vec![0; d.len()]);
+                    let Some((s, n)) = open(&all, d, &mut out) else { return vec![] };
+                    self.link.on_message(s, Message::decode(&out[..n]).unwrap(), from, now)
+                }
+                Datagram::Message(k, body) => self.link.on_greeting(k, body, from, now),
+                Datagram::Foreign => vec![],
+            };
+            let mut out = vec![];
+            for e in events {
+                match e {
+                    Event::Send(to, d) => out.push((to, d)),
+                    e => self.events.push(e),
+                }
+            }
+            out
         }
-        events
+    }
+
+    /// Everything that travelled: when, from, to, what.
+    type Tape = Vec<(u64, SocketAddr, SocketAddr, Vec<u8>)>;
+
+    /// Lets the PCs run, in steps of 50 ms, with `pass` deciding what gets through.
+    fn run(pcs: &mut [&mut Pc], from_ns: u64, to_ns: u64, pass: impl Fn(u8, u8) -> bool) -> Tape {
+        let mut tape = vec![];
+        let mut now = from_ns;
+        while now < to_ns {
+            let mut air: Vec<(SocketAddr, SocketAddr, Vec<u8>)> = vec![];
+            for p in pcs.iter_mut() {
+                let mut out = p.link.tick(now);
+                if now % (S / 2) == 0 || p.link.hurry {
+                    let (lines, resting) = (p.lines.clone(), p.resting.clone());
+                    out.extend(p.link.hellos(&lines, &resting, now));
+                }
+                air.extend(out.into_iter().map(|(to, d)| (addr(p.n), to, d)));
+            }
+            while !air.is_empty() {
+                let mut next = vec![];
+                for (from, to, d) in air {
+                    tape.push((now, from, to, d.clone()));
+                    if let Some(p) = pcs.iter_mut().find(|p| addr(p.n) == to)
+                        && let SocketAddr::V4(a) = from
+                        && pass(a.ip().octets()[3], p.n)
+                    {
+                        next.extend(p.receive(&d, from, now).into_iter().map(|(back, d)| (to, back, d)));
+                    }
+                }
+                air = next;
+            }
+            now += S / 20;
+        }
+        tape
+    }
+
+    fn all(_: u8, _: u8) -> bool {
+        true
     }
 
     #[test]
-    fn choosing_on_one_side_links_both_and_lines_appear() {
-        let (mut a, mut b) = (link(1, Some(2)), link(2, None));
-        assert_eq!((a.status(0), b.status(0)), (Status::Looking, Status::NoPeer));
-        exchange(&mut a, &mut b, &[line("Radio", 5)], S);
-        exchange(&mut a, &mut b, &[line("Radio", 5)], S);
-        assert_eq!((a.status(S), b.status(S)), (Status::Linked, Status::Linked));
-        assert_eq!(b.lines(S), [line("Radio", 5)]);
-        assert_eq!((b.last_lines()[0].stream, b.last_lines()[0].label.as_str()), (5, "Radio"));
-        assert_eq!(a.peer().unwrap().name.as_deref(), Some("PC2"));
+    fn members_link_by_themselves_and_lines_appear() {
+        let key = StationKey::new_random();
+        // Only one of them knows the other; that is how it is right after joining.
+        let (mut a, mut b) = (pc(1, &key, &[2]), pc(2, &key, &[]));
+        a.lines = vec![line("Radio", 5)];
+        assert_eq!((a.link.status(0), b.link.status(0)), (Status::Looking, Status::NoPeer));
+        run(&mut [&mut a, &mut b], 0, S, all);
+        assert_eq!((a.link.status(S), b.link.status(S)), (Status::Linked, Status::Linked));
+        assert_eq!(b.link.lines(S), [line("Radio", 5)]);
+        assert_eq!((b.link.other_name(), b.events.as_slice()), (Some("PC1"), &[Event::Changed][..]));
+        assert_eq!(b.link.members(), [saved(1)]);
+        assert!(a.link.target(S).unwrap().1 == addr(2));
     }
 
     #[test]
-    fn pulled_line_is_reported_but_silence_is_not() {
-        let (mut a, mut b) = (link(1, Some(2)), link(2, None));
-        exchange(&mut a, &mut b, &[line("Radio", 5), line("Tone", 6)], 0);
-        let events = exchange(&mut a, &mut b, &[line("Tone", 6)], S);
-        assert_eq!(events, [Event::LinesPulled(vec!["Radio".into()])]);
+    fn different_stations_ignore_each_other() {
+        let (mut a, mut b) = (pc(1, &StationKey::new_random(), &[2]), pc(2, &StationKey::new_random(), &[1]));
+        a.lines = vec![line("Evil", 5)];
+        run(&mut [&mut a, &mut b], 0, 10 * S, all);
+        for p in [&a, &b] {
+            assert_eq!(p.link.status(10 * S), Status::Looking);
+            assert!(p.link.sessions().is_empty() && p.events.is_empty() && p.link.target(10 * S).is_none());
+        }
+        // They do see each other's beacons, which gives a better hint than "looking".
+        for t in [10 * S, 16 * S] {
+            let d = b.link.beacon(true, false).encode();
+            a.receive(&d, addr(2), t);
+        }
+        assert_eq!(a.link.status(16 * S), Status::OtherKey);
+    }
+
+    #[test]
+    fn pulled_line_is_reported_but_silence_and_resting_are_not() {
+        let key = StationKey::new_random();
+        let (mut a, mut b) = (pc(1, &key, &[2]), pc(2, &key, &[1]));
+        a.lines = vec![line("Radio", 5), line("Tone", 6), line("Mic", 7)];
+        run(&mut [&mut a, &mut b], 0, S, all);
+        a.lines = vec![line("Tone", 6)];
+        a.resting = vec!["Mic".into()];
+        run(&mut [&mut a, &mut b], S, 2 * S, all);
+        assert_eq!(b.events, [Event::LinesPulled(vec!["Radio".into()])]);
+        assert_eq!(b.link.resting(), ["Mic"]);
         // The other PC vanishes: its lines are gone, but nothing was pulled.
-        assert_eq!(b.lines(9 * S), []);
-        assert_eq!(b.status(9 * S), Status::Looking);
-        // It restarts with a new stream id: same line, nothing pulled.
-        assert!(exchange(&mut a, &mut b, &[line("Tone", 9)], 10 * S).is_empty());
-        assert!(b.last_lines().iter().any(|l| l.stream == 9 && l.label == "Tone"));
+        b.events.clear();
+        run(&mut [&mut b], 2 * S, 9 * S, all);
+        assert_eq!((b.link.lines(9 * S), b.link.status(9 * S)), (&[][..], Status::Looking));
+        assert_eq!(b.link.last_lines().len(), 1);
+        // It restarts with a new stream id: same line, nothing pulled, new keys, no help needed.
+        let mut a = pc(1, &key, &[2]);
+        (a.lines, a.resting) = (vec![line("Tone", 9)], vec!["Mic".into()]);
+        run(&mut [&mut a, &mut b], 9 * S, 12 * S, all);
+        assert_eq!((b.link.lines(12 * S), b.events.len()), (&[line("Tone", 9)][..], 0));
+        assert_eq!(a.link.status(12 * S), Status::Linked);
     }
 
     #[test]
-    fn a_resting_line_is_gone_but_not_pulled() {
-        let (mut a, mut b) = (link(1, Some(2)), link(2, None));
-        exchange(&mut a, &mut b, &[line("Radio", 5)], 0);
-        let events = b.on_message(a.hello(vec![], vec!["Radio".into()], 1), addr(1), 1);
-        assert_eq!(events, []);
-        assert_eq!((b.lines(1), b.resting()), (&[][..], &["Radio".to_string()][..]));
+    fn a_whole_recording_played_later_changes_nothing() {
+        let key = StationKey::new_random();
+        let (mut a, mut b) = (pc(1, &key, &[2]), pc(2, &key, &[1]));
+        a.lines = vec![line("Radio", 5)];
+        let tape = run(&mut [&mut a, &mut b], 0, 3 * S, all);
+        assert!(tape.len() > 10);
+        // Against both PCs as they run, and against both after a restart.
+        let lines = b.link.lines(3 * S).to_vec();
+        let (mut a2, mut b2) = (pc(1, &key, &[2]), pc(2, &key, &[1]));
+        for (now, from, to, d) in &tape {
+            for p in [&mut a, &mut b, &mut a2, &mut b2].into_iter().filter(|p| addr(p.n) == *to) {
+                p.receive(d, *from, 20 * S + now);
+            }
+        }
+        for p in [&a, &b, &a2, &b2] {
+            assert!(!matches!(p.link.status(23 * S), Status::Linked | Status::ShowsAnother));
+            assert!(p.link.lines(23 * S).is_empty() && p.events.is_empty() && p.link.target(23 * S).is_none());
+        }
+        assert_eq!(b.link.last_lines(), lines);
+        // And the real ones still find each other.
+        run(&mut [&mut a2, &mut b], 23 * S, 27 * S, all);
+        assert_eq!(b.link.status(27 * S), Status::Linked);
     }
 
     #[test]
-    fn bye_ends_the_link_at_once_but_keeps_the_choice() {
-        let (mut a, mut b) = (link(1, Some(2)), link(2, None));
-        exchange(&mut a, &mut b, &[], 0);
-        let events = b.on_message(Message::Bye { id: "id1".into() }, addr(1), 1);
-        assert_eq!(events, [Event::Left]);
-        assert_eq!(b.status(1), Status::Looking);
-        assert!(b.peer().is_some());
+    fn closing_leaving_and_a_new_key() {
+        let key = StationKey::new_random();
+        for why in [Goodbye::Closing, Goodbye::Leaving, Goodbye::NewKey] {
+            let (mut a, mut b) = (pc(1, &key, &[2]), pc(2, &key, &[1]));
+            run(&mut [&mut a, &mut b], 0, S, all);
+            for (_, d) in a.link.byes(why) {
+                b.receive(&d, addr(1), S);
+            }
+            assert_eq!(b.events[0], Event::Gone);
+            assert!(b.link.sessions().is_empty() && b.link.key().is_some());
+            match why {
+                Goodbye::Closing => assert_eq!((b.link.status(S), b.events.len()), (Status::Looking, 1)),
+                Goodbye::Leaving => assert_eq!(b.events[1], Event::MemberLeft("PC1".into())),
+                Goodbye::NewKey => assert_eq!(b.events[1], Event::NewKey("PC1".into())),
+            }
+            assert_eq!(b.link.members().is_empty(), why != Goodbye::Closing);
+        }
     }
 
     #[test]
     fn one_way_network_is_recognised() {
-        let (mut a, mut b) = (link(1, Some(2)), link(2, Some(1)));
-        // b's messages reach a, a's do not reach b.
-        a.on_message(b.hello(vec![], vec![], 0), addr(2), 0);
-        assert_eq!(a.status(0), Status::CannotHearUs);
-        assert_eq!(b.status(0), Status::Looking);
-        b.on_message(a.hello(vec![], vec![], 0), addr(1), 0);
-        assert_eq!(b.status(0), Status::Linked);
+        let key = StationKey::new_random();
+        let (mut a, mut b) = (pc(1, &key, &[2]), pc(2, &key, &[1]));
+        // b's messages reach a, a's do not reach b: there can be no session.
+        run(&mut [&mut a, &mut b], 0, 5 * S, |from, _| from == 2);
+        assert_eq!((a.link.status(5 * S), b.link.status(5 * S)), (Status::CannotHearUs, Status::Looking));
+        run(&mut [&mut a, &mut b], 5 * S, 8 * S, all);
+        assert_eq!((a.link.status(8 * S), b.link.status(8 * S)), (Status::Linked, Status::Linked));
     }
 
     #[test]
-    fn a_third_pc_cannot_take_over() {
-        let (mut a, mut b) = (link(1, Some(2)), link(2, None));
-        exchange(&mut a, &mut b, &[line("Radio", 5)], 0);
-        let mut c = link(3, Some(2));
-        let events = b.on_message(c.hello(vec![line("Evil", 5)], vec![], 0), addr(3), 0);
-        let [Event::Reply(reply)] = &events[..] else { panic!("{events:?}") };
-        assert_eq!(b.lines(0), [line("Radio", 5)]);
-        c.on_message(reply.clone(), addr(2), 0);
-        assert_eq!(c.status(0), Status::NotLinkedBack);
+    fn a_third_member_has_a_session_but_does_not_take_over_the_board() {
+        let key = StationKey::new_random();
+        let (mut a, mut b, mut c) = (pc(1, &key, &[2]), pc(2, &key, &[1]), pc(3, &key, &[1, 2]));
+        a.lines = vec![line("Radio", 5)];
+        run(&mut [&mut a, &mut b], 0, S, all);
+        c.link.set_other("id2");
+        c.lines = vec![line("Mine", 5)];
+        b.lines = vec![line("Voice", 8)];
+        run(&mut [&mut a, &mut b, &mut c], S, 5 * S, all);
+        assert_eq!(b.link.lines(5 * S), [line("Radio", 5)]);
+        assert_eq!((b.link.status(5 * S), b.link.status_of("id3", 5 * S)), (Status::Linked, Status::Linked));
+        assert_eq!((c.link.status(5 * S), a.link.status_of("id3", 5 * S)), (Status::ShowsAnother, Status::ShowsAnother));
+        assert_eq!((b.link.members().len(), b.link.sessions().len() >= 2), (2, true));
+        // Choosing it is enough to swap.
+        b.link.set_other("id3");
+        run(&mut [&mut a, &mut b, &mut c], 5 * S, 6 * S, all);
+        assert_eq!((b.link.lines(6 * S), c.link.status(6 * S)), (&[line("Mine", 5)][..], Status::Linked));
+        assert_eq!(a.link.status(6 * S), Status::ShowsAnother);
+        // It did not pull its lines, so nobody's cords go.
+        assert!([&a, &b, &c].iter().all(|p| !p.events.iter().any(|e| matches!(e, Event::LinesPulled(_)))));
     }
 
     #[test]
-    fn beacons_are_answered_once_and_follow_a_changed_address() {
-        let (a, mut b) = (link(1, None), link(2, Some(1)));
-        let events = b.on_message(a.beacon(false), addr(1), 0);
-        assert_eq!(events[0], Event::Reply(b.beacon(true)));
-        assert!(b.on_message(a.beacon(true), addr(1), 0).is_empty());
-        assert_eq!(b.found().count(), 1);
-        assert_eq!(b.on_message(a.beacon(true), addr(9), S), [Event::PeerChanged]);
-        assert_eq!(b.peer().unwrap().addr, addr(9));
-        assert!(b.on_message(b.beacon(false), addr(2), 0).is_empty());
-        b.tick(60 * S);
-        assert_eq!(b.found().count(), 0);
+    fn beacons_only_list_a_pc_and_help_to_find_a_member_that_moved() {
+        let key = StationKey::new_random();
+        let (mut a, mut b) = (pc(1, &key, &[2]), pc(2, &key, &[1]));
+        let beacon = Beacon { id: "id2".into(), name: "FAKE".into(), reply: false, adding: true };
+        assert_eq!(a.receive(&beacon.encode(), addr(9), 0).len(), 1);
+        assert!(a.receive(&Beacon { reply: true, ..beacon }.encode(), addr(9), 0).is_empty());
+        assert!(a.receive(&a.link.beacon(false, false).encode(), addr(1), 0).is_empty());
+        assert_eq!(a.link.members(), [saved(2)]);
+        assert!(a.events.is_empty() && a.link.found().next().unwrap().adding);
+        run(&mut [&mut a, &mut b], 0, 2 * S, all);
+        assert_eq!((a.link.status(2 * S), a.link.other_name()), (Status::Linked, Some("PC2")));
+
+        // b gets another address and says so.
+        b.n = 7;
+        let d = b.link.beacon(false, false).encode();
+        a.receive(&d, addr(7), 3 * S);
+        run(&mut [&mut a, &mut b], 6 * S, 9 * S, all);
+        assert_eq!(a.link.status(9 * S), Status::Linked);
+        assert_eq!(a.link.members()[0].address, Some(addr(7)));
+
+        for i in 0..1000 {
+            let b = Beacon { id: format!("x{i}"), name: "X".into(), reply: true, adding: false };
+            a.link.on_beacon(b, Age::Same, addr(9), 9 * S);
+        }
+        assert!(a.link.found().count() <= MAX_FOUND);
+        a.link.tick(60 * S);
+        assert_eq!(a.link.found().count(), 0);
     }
 
     #[test]
-    fn unlinked_on_purpose_stays_unlinked() {
-        let (mut a, mut b) = (link(1, Some(2)), link(2, None));
-        b.auto_accept = false;
-        exchange(&mut a, &mut b, &[], 0);
-        assert_eq!(b.status(0), Status::NoPeer);
+    fn an_older_version_nearby_is_listed_and_not_answered() {
+        let mut a = pc(1, &StationKey::new_random(), &[]);
+        let old = b"SHKC\x01{\"type\":\"beacon\",\"id\":\"x\",\"name\":\"OLD\",\"reply\":false}";
+        assert!(a.receive(old, addr(5), 0).is_empty());
+        let f = a.link.found().next().unwrap();
+        assert_eq!((f.name.as_str(), f.age), ("OLD", Age::Older));
     }
 }

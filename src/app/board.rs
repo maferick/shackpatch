@@ -16,15 +16,18 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use shackpatch::control::Line;
-use shackpatch::link::{Found, Link, Peer, Status};
+use shackpatch::control::{Goodbye, Line};
+use shackpatch::link::{Found, Link, Status};
+use shackpatch::pairing::{self, Host, HostState, Join, Refusal, SavedMember, Welcome, random_code};
+use shackpatch::secure::StationKey;
+use shackpatch::wire::Kind;
 
 use super::cables::{self, Cables};
-use super::config::{Config, DeviceSettings, Dest, Patch, SavedBoard, SavedPeer, Source, SourceSettings};
+use super::config::{Config, DeviceSettings, Dest, Patch, SavedBoard, SavedPeer, SavedStation, Source, SourceSettings};
 use super::firewall::{self, Verdict};
 use super::net::Net;
 use super::transmit::Transmitters;
-use super::{now_ns, patching};
+use super::{now_ns, patching, secret};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Why {
@@ -76,6 +79,18 @@ pub struct Seen {
     pub firewall: Option<Verdict>,
     pub port_error: Option<String>,
     pub save_error: Option<String>,
+    /// The settings name a station, but its key cannot be used here.
+    pub key_error: Option<String>,
+}
+
+/// Adding a PC to the station, or joining one.
+#[derive(Default)]
+struct Pairing {
+    /// Shows a code.
+    host: Option<Host>,
+    join: Option<Join>,
+    /// Name of the PC that the last code was typed for, and what came of it.
+    tried: Option<(String, Option<Refusal>)>,
 }
 
 /// What "Undo" brings back.
@@ -97,6 +112,9 @@ pub struct Board {
     pub link: Mutex<Link>,
     pub seen: Mutex<Seen>,
     pub net: Net,
+    pairing: Mutex<Pairing>,
+    /// An address typed by hand, where broadcasts do not reach.
+    pub look_at: Mutex<Option<SocketAddr>>,
     pub cables: Mutex<Cables>,
     /// Stream ids of the lines being sent, by label.
     pub sending: Mutex<BTreeMap<String, u32>>,
@@ -114,12 +132,30 @@ pub struct Board {
     wake: (Mutex<bool>, Condvar),
 }
 
-/// Everything about the other PC that the window shows.
-pub struct LinkView {
+#[derive(Clone)]
+pub struct MemberView {
+    pub id: String,
+    pub name: String,
     pub status: Status,
-    pub peer: Option<Peer>,
+}
+
+/// Everything about the station and the other PC that the window shows.
+#[derive(Clone)]
+pub struct LinkView {
+    /// Name of the station, if this PC is in one.
+    pub station: Option<String>,
+    /// Status of the PC on the board.
+    pub status: Status,
+    /// Id of the PC on the board.
+    pub other: Option<String>,
+    /// All members except this PC.
+    pub members: Vec<MemberView>,
     pub found: Vec<Found>,
     pub lines: Vec<Line>,
+    /// The code this PC shows, and how that goes.
+    pub adding: Option<(String, HostState)>,
+    /// The PC whose code was typed here; why it failed, or None while it goes on.
+    pub joining: Option<(String, Option<Refusal>)>,
 }
 
 impl Board {
@@ -132,6 +168,8 @@ impl Board {
             link: Mutex::new(link),
             seen: Mutex::default(),
             net: Net::default(),
+            pairing: Mutex::default(),
+            look_at: Mutex::default(),
             cables: Mutex::default(),
             sending: Mutex::default(),
             transmitters: Transmitters::default(),
@@ -147,9 +185,10 @@ impl Board {
 
     /// Starts the background threads.
     pub fn start(path: PathBuf, config: Config, listen_on: IpAddr) -> (Arc<Board>, Vec<JoinHandle<()>>) {
-        let peer = config.peer.clone().map(|p| Peer { id: p.id, name: p.name, addr: p.address });
-        let link = Link::new(config.network_id(), config.display_name(), peer, config.accept_link);
+        let mut link = Link::new(config.network_id(), config.display_name());
+        let key_error = open_station(&mut link, &config).err();
         let board = Arc::new(Board::new(path, config, listen_on, link));
+        board.seen.lock().unwrap().key_error = key_error;
         let run = |name: &str, f: fn(&Arc<Board>)| {
             let b = board.clone();
             std::thread::Builder::new().name(name.into()).spawn(move || f(&b)).expect("thread")
@@ -465,7 +504,7 @@ impl Board {
         self.pulled_there.lock().unwrap().extend(gone.into_iter().map(|p| (p, now)));
     }
 
-    pub fn peer_left(&self) {
+    pub fn other_gone(&self) {
         let c = self.config().clone();
         let fed = |d: &Dest| c.patches().iter().any(|p| p.to == *d && matches!(p.from, Source::Line(_)));
         self.disarm(fed, "the other PC has gone");
@@ -516,29 +555,189 @@ impl Board {
         self.link.lock().unwrap().name = self.config().display_name();
     }
 
-    /// Chooses the other PC, or none. After choosing none, nobody can link until one is chosen.
-    pub fn choose_peer(&self, peer: Option<Peer>) {
-        let accept = peer.is_some();
-        self.peer_left();
-        self.net.send_bye(self);
-        {
-            let mut link = self.link.lock().unwrap();
-            link.auto_accept = accept;
-            link.set_peer(peer);
-        }
-        self.change(|c| c.accept_link = accept);
-        self.remember_peer();
+    pub fn tell(&self, text: String) {
+        self.notices.lock().unwrap().push(text);
+        self.redraw();
     }
 
-    pub fn choose_address(&self, addr: SocketAddr) {
-        self.choose_peer(Some(Peer { id: None, name: None, addr }));
+    /// Puts another member on the board.
+    pub fn choose_other(&self, id: &str) {
+        self.other_gone();
+        self.link.lock().unwrap().set_other(id);
+        self.remember_station();
     }
 
-    pub fn remember_peer(&self) {
-        let peer = self.link.lock().unwrap().peer().cloned();
+    /// Writes the members and the PC on the board to the settings.
+    pub fn remember_station(&self) {
+        let (members, other) = {
+            let link = self.link.lock().unwrap();
+            let other = link.other().map(|id| SavedPeer { id: Some(id.clone()), name: link.other_name().map(Into::into) });
+            (link.members(), other)
+        };
         self.change(|c| {
-            c.peer = peer.map(|p| SavedPeer { id: p.id, name: p.name, address: p.addr });
+            if let Some(s) = &mut c.station {
+                s.members = members;
+            }
+            // Keeps the last name when nobody is left, for the cords that wait for it.
+            if other.is_some() {
+                c.peer = other;
+            }
         });
+    }
+
+    /// Becomes a member with this key, whether new or received, and says goodbye to the members of
+    /// the station it was in. Nothing changes if Windows cannot
+    /// keep the key safe.
+    fn enter(&self, key: StationKey, name: String, members: Vec<SavedMember>, bye: Goodbye) -> Result<()> {
+        let protected = secret::protect(key.bytes())?;
+        self.other_gone();
+        self.net.send_byes(self, bye);
+        // The PC on the board stays the same if it is in this station too.
+        let other = self.config().peer.as_ref().and_then(|p| p.id.clone());
+        self.link.lock().unwrap().enter(key, members.clone(), other);
+        self.seen.lock().unwrap().key_error = None;
+        self.change(|c| c.station = Some(SavedStation { name, key: protected, members, new_key_by: None }));
+        self.remember_station();
+        self.net.publish_routes(self);
+        Ok(())
+    }
+
+    /// Starts a station with this PC as its first member.
+    pub fn start_station(&self, name: &str) -> Result<()> {
+        let name = name.trim();
+        let name = if name.is_empty() { self.config().display_name() } else { name.into() };
+        *self.pairing.lock().unwrap() = Pairing::default();
+        self.enter(StationKey::new_random(), name, vec![], Goodbye::NewKey)
+    }
+
+    /// Shuts every other PC out until it is added again.
+    pub fn new_station_key(&self) -> Result<()> {
+        let Some(name) = self.config().station.as_ref().map(|s| s.name.clone()) else { return Ok(()) };
+        self.start_station(&name)
+    }
+
+    pub fn leave_station(&self) {
+        self.other_gone();
+        self.net.send_byes(self, Goodbye::Leaving);
+        *self.pairing.lock().unwrap() = Pairing::default();
+        self.link.lock().unwrap().leave();
+        self.net.publish_routes(self);
+        self.seen.lock().unwrap().key_error = None;
+        self.change(|c| (c.station, c.peer) = (None, None));
+    }
+
+    /// Another member started over with a new key and left us behind.
+    pub fn key_replaced_by(&self, name: String) {
+        self.change(|c| {
+            if let Some(s) = &mut c.station {
+                s.new_key_by = Some(name);
+            }
+        });
+    }
+
+    /// Shows a code that lets one PC join.
+    pub fn add_pc(&self) {
+        let test = self.config().test.clone().unwrap_or_default();
+        let code = test.code.unwrap_or_else(random_code);
+        let lasts = test.code_lasts_s.map_or(pairing::CODE_LASTS_NS, |s| (s * 1e9) as u64);
+        let id = self.link.lock().unwrap().id.clone();
+        self.pairing.lock().unwrap().host = Some(Host::new(id, code, lasts, now_ns()));
+        self.redraw();
+    }
+
+    pub fn stop_adding(&self) {
+        self.pairing.lock().unwrap().host = None;
+        self.redraw();
+    }
+
+    /// Tries a code that this PC shows.
+    pub fn join(&self, host: &Found, code: &str) {
+        let (id, name) = {
+            let link = self.link.lock().unwrap();
+            (link.id.clone(), link.name.clone())
+        };
+        let digits: String = code.chars().filter(char::is_ascii_digit).collect();
+        let mut p = self.pairing.lock().unwrap();
+        p.join = Some(Join::new(&digits, &id, &name, &host.id, host.addr, now_ns()));
+        p.tried = Some((host.name.clone(), None));
+    }
+
+    pub fn stop_joining(&self) {
+        let mut p = self.pairing.lock().unwrap();
+        (p.join, p.tried) = (None, None);
+    }
+
+    /// A code was typed here, and the window still shows what came of it.
+    pub fn joining(&self) -> bool {
+        self.pairing.lock().unwrap().tried.is_some()
+    }
+
+    /// This PC shows a code that works.
+    pub fn pairing_now(&self) -> bool {
+        self.pairing.lock().unwrap().host.as_ref().is_some_and(|h| h.waiting(now_ns()))
+    }
+
+    pub fn beacon(&self, reply: bool) -> Vec<u8> {
+        let adding = self.pairing_now();
+        self.link.lock().unwrap().beacon(reply, adding).encode()
+    }
+
+    /// A message about joining. Gives the answer, if any.
+    pub fn on_pairing(&self, kind: Kind, body: &[u8], from: SocketAddr, now: u64) -> Option<Vec<u8>> {
+        if matches!(kind, Kind::PairAsk | Kind::PairProve) {
+            let welcome = self.welcome()?;
+            let answer = self.pairing.lock().unwrap().host.as_mut()?.on_message(kind, body, &welcome, now);
+            self.redraw();
+            return answer;
+        }
+        let done = {
+            let mut p = self.pairing.lock().unwrap();
+            let done = p.join.as_mut().filter(|j| j.host == from)?.on_message(kind, body)?;
+            p.join = None;
+            match &done {
+                Ok(_) => p.tried = None,
+                Err(why) => p.tried = p.tried.take().map(|(name, _)| (name, Some(*why))),
+            }
+            done
+        };
+        if let Ok(Welcome { key, station, mut members }) = done {
+            // The PC that let us in knows its own address least of all.
+            if let Some(host) = members.first_mut() {
+                host.address = Some(from);
+            }
+            self.pairing.lock().unwrap().host = None;
+            if let Err(e) = self.enter(key, station, members, Goodbye::Leaving) {
+                self.tell(format!("{e:#}."));
+            }
+        }
+        self.redraw();
+        None
+    }
+
+    /// What a new PC gets: the key, and who is in the station.
+    fn welcome(&self) -> Option<Welcome> {
+        let station = self.config().station.as_ref()?.name.clone();
+        let link = self.link.lock().unwrap();
+        let me = SavedMember { id: link.id.clone(), name: link.name.clone(), address: None };
+        let members = std::iter::once(me).chain(link.members()).collect();
+        Some(Welcome { key: link.key()?.clone(), station, members })
+    }
+
+    /// Repeats what has had no answer yet.
+    pub fn pairing_step(&self, now: u64) {
+        let mut p = self.pairing.lock().unwrap();
+        let Some(j) = &mut p.join else { return };
+        let host = j.host;
+        match j.tick(now) {
+            Ok(None) => {}
+            Ok(Some(bytes)) => self.net.send_all(vec![(host, bytes)]),
+            Err(why) => {
+                p.join = None;
+                p.tried = p.tried.take().map(|(name, _)| (name, Some(why)));
+                drop(p);
+                self.redraw();
+            }
+        }
     }
 
     /// The lines this PC offers: every source patched to the other PC. A source whose device is
@@ -563,12 +762,22 @@ impl Board {
 
     pub fn link_view(&self) -> LinkView {
         let now = now_ns();
+        let station = self.config().station.as_ref().map(|s| s.name.clone());
+        let (adding, joining) = {
+            let p = self.pairing.lock().unwrap();
+            (p.host.as_ref().map(|h| (h.code().to_string(), h.state(now))), p.tried.clone())
+        };
         let link = self.link.lock().unwrap();
+        let view = |m: SavedMember| MemberView { status: link.status_of(&m.id, now), id: m.id, name: m.name };
         LinkView {
+            station: station.filter(|_| link.key().is_some()),
             status: link.status(now),
-            peer: link.peer().cloned(),
+            other: link.other().cloned(),
+            members: link.members().into_iter().map(view).collect(),
             found: link.found().cloned().collect(),
             lines: link.lines(now).to_vec(),
+            adding,
+            joining,
         }
     }
 
@@ -576,6 +785,16 @@ impl Board {
         let verdict = self.seen.lock().unwrap().firewall.unwrap_or(Verdict::NotAllowed);
         firewall::ask_to_allow(self.config().port, verdict)
     }
+}
+
+/// Takes the station from the settings. Err says why that does not work.
+fn open_station(link: &mut Link, config: &Config) -> Result<(), String> {
+    let Some(s) = &config.station else { return Ok(()) };
+    let key = secret::unprotect(&s.key).ok().and_then(|k| StationKey::from_bytes(&k)).ok_or(
+        "The station key in these settings only works for the Windows user and PC it was made on, so pair this PC again.",
+    )?;
+    link.enter(key, s.members.clone(), config.peer.as_ref().and_then(|p| p.id.clone()));
+    Ok(())
 }
 
 /// Checks at start and after a port change, then every few seconds until it is allowed.
@@ -602,12 +821,42 @@ fn watch_firewall(board: &Arc<Board>) {
 
 #[cfg(test)]
 mod tests {
+    use shackpatch::control::Message;
+    use shackpatch::wire::{self, Datagram};
+
     use super::*;
 
     /// A board without its background threads.
     fn board() -> Board {
-        let link = Link::new("me".into(), "ME".into(), None, true);
+        named("me")
+    }
+
+    fn named(id: &str) -> Board {
+        let link = Link::new(id.into(), id.to_uppercase());
         Board::new(PathBuf::new(), Config::default(), std::net::Ipv4Addr::LOCALHOST.into(), link)
+    }
+
+    /// Lets `new` type the code that `host` shows. Neither has threads or a socket, so this carries
+    /// the messages.
+    fn pair(new: &Board, host: &Board, code: &str) {
+        let at = SocketAddr::from(([10, 0, 0, 1], 1));
+        let beacon = host.link.lock().unwrap().beacon(true, true);
+        new.link.lock().unwrap().on_beacon(beacon, shackpatch::wire::Age::Same, at, now_ns());
+        let found = new.link_view().found[0].clone();
+        new.join(&found, code);
+        for _ in 0..2 {
+            let mut p = new.pairing.lock().unwrap();
+            let ask = p.join.as_mut().unwrap().tick(now_ns()).unwrap().unwrap();
+            drop(p);
+            let Datagram::Message(kind, body) = wire::read(&ask) else { panic!() };
+            let answer = host.on_pairing(kind, body, at, now_ns()).unwrap();
+            let Datagram::Message(kind, body) = wire::read(&answer) else { panic!() };
+            assert_eq!(new.on_pairing(kind, body, at, now_ns()), None);
+        }
+    }
+
+    fn shown(b: &Board) -> String {
+        b.link_view().adding.unwrap().0
     }
 
     fn mic() -> Source {
@@ -627,6 +876,45 @@ mod tests {
         b.arm(&radio());
         assert!(gate.load(Relaxed));
         (b, gate)
+    }
+
+    #[test]
+    fn a_code_brings_a_pc_into_the_station_and_a_new_key_locks_it_out() {
+        let (a, b) = (named("a"), named("b"));
+        a.start_station(" PI4XYZ ").unwrap();
+        // A PC that shows no code does not even answer.
+        assert_eq!(a.on_pairing(Kind::PairAsk, &[0; 60], ([10, 0, 0, 9], 1).into(), 0), None);
+        a.add_pc();
+        assert!(a.pairing_now());
+        let wrong = if shown(&a) == "000000" { "000001" } else { "000000" };
+        pair(&b, &a, wrong);
+        let v = b.link_view();
+        assert_eq!((v.station, v.joining), (None, Some(("A".into(), Some(Refusal::Wrong)))));
+        pair(&b, &a, &shown(&a));
+        let v = b.link_view();
+        assert_eq!((v.station.as_deref(), v.members[0].name.as_str(), v.joining), (Some("PI4XYZ"), "A", None));
+        assert_eq!(a.link_view().adding.unwrap().1, HostState::Added("B".into()));
+        assert!(!a.pairing_now());
+        let same = |a: &Board, b: &Board| a.link.lock().unwrap().key().unwrap().bytes() == b.link.lock().unwrap().key().unwrap().bytes();
+        assert!(same(&a, &b));
+
+        // The settings hold the key, but not readable, and a restart gets it back.
+        let saved = b.config().clone();
+        let text = serde_json::to_string(&saved).unwrap();
+        let hex: String = a.link.lock().unwrap().key().unwrap().bytes().iter().map(|b| format!("{b:02x}")).collect();
+        assert!(text.contains("PI4XYZ") && !text.contains(&hex));
+        let mut link = Link::new("b".into(), "B".into());
+        open_station(&mut link, &saved).unwrap();
+        assert_eq!((link.key().map(|k| *k.bytes()), link.other_name()), (a.link.lock().unwrap().key().map(|k| *k.bytes()), Some("A")));
+        let mut spoiled = saved.clone();
+        spoiled.station.as_mut().unwrap().key.replace_range(60..62, "xx");
+        assert!(open_station(&mut Link::new("b".into(), "B".into()), &spoiled).is_err());
+
+        a.new_station_key().unwrap();
+        assert!(!same(&a, &b));
+        assert_eq!(a.config().station.as_ref().unwrap().name, "PI4XYZ");
+        b.leave_station();
+        assert!(b.link.lock().unwrap().key().is_none() && b.config().station.is_none());
     }
 
     #[test]
@@ -736,17 +1024,21 @@ mod tests {
     #[test]
     fn a_line_pulled_and_put_back_over_there_gets_its_cord_back_here_unarmed() {
         let b = board();
+        // The other PC, reduced to its half of the session.
         let from = SocketAddr::from(([10, 0, 0, 1], 1));
-        let hello = |lines: Vec<Line>| shackpatch::control::Message::Hello {
-            id: "a".into(),
-            name: "A".into(),
-            hears: None,
-            lines,
-            resting: vec![],
-            rev: 2,
-        };
+        let key = StationKey::new_random();
+        let mut there = Link::new("a".into(), "A".into());
+        let me = SavedMember { id: "me".into(), name: "ME".into(), address: Some(from) };
+        there.enter(key.clone(), vec![me], None);
+        b.link.lock().unwrap().enter(key, vec![], None);
+        let greeting = there.tick(0).remove(0).1;
+        let answer = b.link.lock().unwrap().on_greeting(Kind::Start, &greeting[wire::HEAD..], from, 0).remove(0);
+        let shackpatch::link::Event::Send(_, answer) = answer else { panic!() };
+        there.on_greeting(Kind::Answer, &answer[wire::HEAD..], from, 0);
+        let session = b.link.lock().unwrap().sessions()[0].clone();
         let line = Line { label: "Mic".into(), title: "Voice".into(), color: Some(3), stream: 1 };
-        let tell = |lines| b.link.lock().unwrap().on_message(hello(lines), from, now_ns());
+        let hello = |lines| Message::Hello { name: "A".into(), hears: true, shows: true, lines, resting: vec![] };
+        let tell = |lines| b.link.lock().unwrap().on_message(&session, hello(lines), from, now_ns());
         tell(vec![line.clone()]);
         b.set_transmitter(&radio(), true);
         let s = Source::Line("Mic".into());

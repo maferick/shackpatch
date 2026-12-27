@@ -4,14 +4,16 @@ use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
-use std::sync::atomic::{AtomicBool, AtomicU16};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize};
 use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::time::Duration;
 
-use shackpatch::control::Message;
+use shackpatch::control::{Goodbye, Message, SOUND};
 use shackpatch::engine::Intake;
 use shackpatch::link::{Event, Status};
 use shackpatch::packet::{MAX_PACKET, Packet};
+use shackpatch::secure::{OVERHEAD, Session, open};
+use shackpatch::wire::{self, Datagram, Kind};
 
 use super::board::Board;
 use super::config::{DEFAULT_PORT, Patch, Source};
@@ -31,10 +33,12 @@ enum Change {
     Remove(Patch),
 }
 
-/// Which incoming stream is which line.
+/// What may come in, and which incoming stream is which line.
 #[derive(Clone, Default)]
 struct Routes {
-    from: Option<SocketAddr>,
+    sessions: Vec<Arc<Session>>,
+    /// Id of the member on the board.
+    from: Option<String>,
     lines: Vec<(u32, String, Arc<Peak>)>,
 }
 
@@ -44,8 +48,8 @@ struct Routes {
 #[derive(Default)]
 pub struct Net {
     socket: RwLock<Option<UdpSocket>>,
-    /// Where audio goes. None while not linked.
-    target: RwLock<Option<SocketAddr>>,
+    /// Where audio goes, and how it is protected on the way. None while not linked.
+    target: RwLock<Option<(Arc<Session>, SocketAddr)>>,
     /// For the receive thread, which owns the feeds.
     changes: Mutex<Vec<Change>>,
     routes: Mutex<Routes>,
@@ -55,15 +59,18 @@ pub struct Net {
     pub port: AtomicU16,
     /// How loud each incoming line is, by label, also when no cord takes it anywhere.
     pub line_peaks: Mutex<BTreeMap<String, Arc<Peak>>>,
+    /// Datagrams dropped because they were forged, repeated or not for us.
+    pub refused: AtomicU64,
 }
 
 impl Net {
     /// Sends one audio packet to the other PC. False if it could not be sent.
     pub fn send_audio(&self, p: &Packet) -> bool {
-        let mut buf = [0u8; MAX_PACKET];
-        let n = p.encode(&mut buf);
-        let target = *self.target.read().unwrap();
-        target.is_some_and(|to| self.send(&buf[..n], to))
+        let (mut plain, mut sealed) = ([SOUND; 1 + MAX_PACKET], [0; 1 + MAX_PACKET + OVERHEAD]);
+        let n = p.encode((&mut plain[1..]).try_into().expect("the size of a packet"));
+        let target = self.target.read().unwrap();
+        let Some((session, to)) = target.as_ref() else { return false };
+        session.seal(&plain[..1 + n], &mut sealed).is_some_and(|n| self.send(&sealed[..n], *to))
     }
 
     pub fn add_feed(&self, f: Feed) {
@@ -79,15 +86,16 @@ impl Net {
         self.news.store(true, Release);
     }
 
-    /// Tells the receive thread which lines the other PC sends now.
-    fn publish_routes(&self, board: &Board) {
-        let (from, lines) = {
+    /// Tells the receive thread which sessions there are, and which lines the other PC sends now.
+    pub fn publish_routes(&self, board: &Board) {
+        let (sessions, from, lines) = {
             let link = board.link.lock().unwrap();
             let lines: Vec<_> = link.last_lines().iter().map(|l| (l.stream, l.label.clone())).collect();
-            (link.peer().map(|p| p.addr), lines)
+            (link.sessions(), link.other().cloned(), lines)
         };
         let mut routes = self.routes.lock().unwrap();
         let same = routes.from == from
+            && routes.sessions.iter().map(Arc::as_ptr).eq(sessions.iter().map(Arc::as_ptr))
             && routes.lines.iter().map(|(s, l, _)| (*s, l)).eq(lines.iter().map(|(s, l)| (*s, l)));
         if !same {
             let mut peaks = self.line_peaks.lock().unwrap();
@@ -95,7 +103,7 @@ impl Net {
                 let peak = peaks.entry(l.clone()).or_default().clone();
                 (s, l, peak)
             });
-            *routes = Routes { from, lines: lines.collect() };
+            *routes = Routes { sessions, from, lines: lines.collect() };
             self.news.store(true, Release);
         }
     }
@@ -120,34 +128,58 @@ impl Net {
         self.socket.read().unwrap().as_ref().is_some_and(|s| s.send_to(bytes, to).is_ok())
     }
 
-    pub fn send_bye(&self, board: &Board) {
-        let link = board.link.lock().unwrap();
-        if let Some(p) = link.peer() {
-            self.send(&Message::Bye { id: link.id.clone() }.encode(), p.addr);
+    pub fn send_all(&self, out: Vec<(SocketAddr, Vec<u8>)>) {
+        for (to, bytes) in out {
+            self.send(&bytes, to);
         }
+    }
+
+    pub fn send_byes(&self, board: &Board, why: Goodbye) {
+        let byes = board.link.lock().unwrap().byes(why);
+        self.send_all(byes);
     }
 }
 
-fn open(on: IpAddr, port: u16) -> std::io::Result<UdpSocket> {
+fn listen(on: IpAddr, port: u16) -> std::io::Result<UdpSocket> {
     let s = UdpSocket::bind((on, port))?;
     s.set_broadcast(true)?;
     s.set_read_timeout(Some(Duration::from_millis(100)))?;
     Ok(s)
 }
 
+/// For the thread that handles everything except sound.
+enum Post {
+    /// Came through a session, so it is from a member.
+    Sealed(Arc<Session>, Message),
+    /// Anybody may have sent this.
+    Open(Vec<u8>),
+}
+
+/// How much may wait to be handled. Strangers get only a part of it, so that a flood of theirs
+/// cannot crowd out the members or fill the memory.
+const MAX_POST: usize = 256;
+const MAX_OPEN_POST: usize = 64;
+
 /// Keeps the socket open on the chosen port and handles everything that arrives.
 pub fn receive(board: &Arc<Board>) {
     use_audio_priority();
     let mut current: Option<(UdpSocket, IpAddr, u16)> = None;
-    let mut buf = vec![0u8; 65_536];
+    let (mut buf, mut plain) = (vec![0u8; 65_536], vec![0u8; 65_536]);
     let mut stalls = Stalls::new("receive (time per packet)");
     let (mut feeds, mut routes) = (vec![], Routes::default());
     // Control messages change things that other threads look at, so another thread handles them.
-    let (control, messages) = mpsc::channel::<(Message, SocketAddr, u64)>();
-    let b = board.clone();
+    let (control, messages) = mpsc::sync_channel::<(Post, SocketAddr, u64)>(MAX_POST);
+    let strangers = Arc::new(AtomicUsize::new(0));
+    let (b, waiting) = (board.clone(), strangers.clone());
     let handler = std::thread::spawn(move || {
         for (m, from, now) in messages {
-            on_control(&b, m, from, now);
+            match m {
+                Post::Sealed(session, m) => on_member(&b, &session, m, from, now),
+                Post::Open(bytes) => {
+                    waiting.fetch_sub(1, Relaxed);
+                    on_stranger(&b, &bytes, from, now);
+                }
+            }
         }
     });
     while !board.stopping() {
@@ -159,7 +191,7 @@ pub fn receive(board: &Arc<Board>) {
         if current.as_ref().is_none_or(|(_, o, p)| (*o, *p) != (on, port)) {
             *board.net.socket.write().unwrap() = None;
             current = None;
-            let opened = open(on, port).and_then(|s| Ok((s.try_clone()?, s)));
+            let opened = listen(on, port).and_then(|s| Ok((s.try_clone()?, s)));
             let error = match opened {
                 Ok((copy, s)) => {
                     *board.net.socket.write().unwrap() = Some(copy);
@@ -183,13 +215,33 @@ pub fn receive(board: &Arc<Board>) {
         let Ok((n, from)) = socket.recv_from(&mut buf) else { continue };
         let now = now_ns();
         stalls.start();
-        if Message::is_control(&buf[..n]) {
-            if let Some(m) = Message::decode(&buf[..n]) {
-                let _ = control.send((m, from, now));
+        let refuse = || board.net.refused.fetch_add(1, Relaxed);
+        match wire::read(&buf[..n]) {
+            Datagram::Message(Kind::Sealed, _) => {
+                board.net.catch_up(&mut feeds, &mut routes);
+                if let Some((session, n)) = open(&routes.sessions, &buf[..n], &mut plain) {
+                    if let Some(sound) = plain[..n].strip_prefix(&[SOUND]) {
+                        if let Ok(p) = Packet::decode(sound) {
+                            on_audio(&mut feeds, &routes, p, &session.member, now);
+                        }
+                    } else if let Some(m) = Message::decode(&plain[..n]) {
+                        // Full: the next one comes in half a second.
+                        let _ = control.try_send((Post::Sealed(session.clone(), m), from, now));
+                    }
+                } else {
+                    refuse();
+                }
             }
-        } else if let Ok(p) = Packet::decode(&buf[..n]) {
-            board.net.catch_up(&mut feeds, &mut routes);
-            on_audio(&mut feeds, &routes, p, from, now);
+            Datagram::Foreign => {
+                refuse();
+            }
+            _ if strangers.load(Relaxed) < MAX_OPEN_POST => {
+                strangers.fetch_add(1, Relaxed);
+                if control.try_send((Post::Open(buf[..n].to_vec()), from, now)).is_err() {
+                    strangers.fetch_sub(1, Relaxed);
+                }
+            }
+            _ => {}
         }
         stalls.beat(0);
     }
@@ -197,8 +249,8 @@ pub fn receive(board: &Arc<Board>) {
     let _ = handler.join();
 }
 
-fn on_audio(feeds: &mut [Feed], routes: &Routes, p: Packet, from: SocketAddr, now: u64) {
-    if routes.from != Some(from) {
+fn on_audio(feeds: &mut [Feed], routes: &Routes, p: Packet, from: &str, now: u64) {
+    if routes.from.as_deref() != Some(from) {
         return;
     }
     let Some((_, label, peak)) = routes.lines.iter().find(|(s, ..)| *s == p.stream_id) else { return };
@@ -214,26 +266,52 @@ fn on_audio(feeds: &mut [Feed], routes: &Routes, p: Packet, from: SocketAddr, no
     }
 }
 
-fn on_control(board: &Board, m: Message, from: SocketAddr, now: u64) {
-    let (events, before, after) = {
-        let mut link = board.link.lock().unwrap();
-        let before = link.status(now);
-        let events = link.on_message(m, from, now);
-        (events, before, link.status(now))
-    };
+fn on_member(board: &Board, session: &Arc<Session>, m: Message, from: SocketAddr, now: u64) {
+    then(board, now, |board| board.link.lock().unwrap().on_message(session, m, from, now));
+}
+
+/// Beacons, the start of a session, and joining with a code.
+fn on_stranger(board: &Board, bytes: &[u8], from: SocketAddr, now: u64) {
+    match wire::read(bytes) {
+        Datagram::Beacon(b, age) => {
+            let answer = board.link.lock().unwrap().on_beacon(b, age, from, now);
+            if answer {
+                let beacon = board.beacon(true);
+                board.net.send(&beacon, from);
+            }
+        }
+        Datagram::Message(kind @ (Kind::Start | Kind::Answer), body) => {
+            then(board, now, |board| board.link.lock().unwrap().on_greeting(kind, body, from, now));
+        }
+        Datagram::Message(kind, body) => {
+            if let Some(answer) = board.on_pairing(kind, body, from, now) {
+                board.net.send(&answer, from);
+            }
+        }
+        Datagram::Foreign => {}
+    }
+}
+
+/// Lets the link handle something, and does what follows from it.
+fn then(board: &Board, now: u64, f: impl FnOnce(&Board) -> Vec<Event>) {
+    let before = board.link.lock().unwrap().status(now);
+    let events = f(board);
+    // First, so that the receiving thread knows a session before the other side uses it.
+    board.net.publish_routes(board);
     for e in events {
         match e {
-            Event::Reply(m) => {
-                board.net.send(&m.encode(), from);
+            Event::Send(to, bytes) => {
+                board.net.send(&bytes, to);
             }
-            Event::PeerChanged => board.remember_peer(),
+            Event::Changed => board.remember_station(),
             Event::LinesPulled(labels) => board.lines_pulled(&labels),
-            Event::Left => board.peer_left(),
+            Event::Gone => board.other_gone(),
+            Event::MemberLeft(name) => board.tell(format!("{name} left the station.")),
+            Event::NewKey(name) => board.key_replaced_by(name),
         }
     }
-    board.net.publish_routes(board);
     board.learn_lines();
-    if before != after {
+    if before != board.link.lock().unwrap().status(now) {
         board.wake();
     }
 }
@@ -261,47 +339,56 @@ fn everywhere(on: IpAddr, port: u16) -> Vec<SocketAddr> {
     out
 }
 
-/// Tells the other PC twice a second how things are, and looks for PCs now and then.
+/// Tells the members twice a second how things are, greets those that are not linked, and looks
+/// for PCs now and then.
 pub fn announce(board: &Arc<Board>) {
     const HELLO_NS: u64 = 500_000_000;
     let mut last_hello = 0;
-    let mut last_look: Option<u64> = None;
+    let mut last_look: Option<(u64, bool)> = None;
     let mut last_lines = vec![];
     while !board.stopping() {
         std::thread::sleep(Duration::from_millis(50));
         let now = now_ns();
         let (lines, resting) = board.offered();
-        let (hello, peer, linked) = {
+        let (out, target, linked) = {
             let mut link = board.link.lock().unwrap();
-            link.tick(now);
-            let hello = link.hello(lines.clone(), resting, now);
-            (hello, link.peer().map(|p| p.addr), link.status(now) == Status::Linked)
+            let mut out = link.tick(now);
+            if link.hurry || now - last_hello > HELLO_NS || lines != last_lines {
+                out.extend(link.hellos(&lines, &resting, now));
+                last_hello = now;
+                last_lines = lines;
+            }
+            (out, link.target(now), link.status(now) == Status::Linked)
         };
         board.net.publish_routes(board);
         // Only when it changes, because the audio threads read it.
-        let target = peer.filter(|_| linked);
-        if *board.net.target.read().unwrap() != target {
+        let same = |a: &(Arc<Session>, SocketAddr), b: &(Arc<Session>, SocketAddr)| Arc::ptr_eq(&a.0, &b.0) && a.1 == b.1;
+        let changed = match (&*board.net.target.read().unwrap(), &target) {
+            (Some(a), Some(b)) => !same(a, b),
+            (a, b) => a.is_some() != b.is_some(),
+        };
+        if changed {
             *board.net.target.write().unwrap() = target;
         }
-        if let Some(to) = peer
-            && (now - last_hello > HELLO_NS || lines != last_lines)
-        {
-            board.net.send(&hello.encode(), to);
-            last_hello = now;
-            last_lines = lines;
-        }
-        let pause = if linked { 10_000_000_000 } else { 2_000_000_000 };
-        if last_look.is_none_or(|t| now - t > pause) {
-            let beacon = board.link.lock().unwrap().beacon(false).encode();
+        board.net.send_all(out);
+        board.pairing_step(now);
+
+        // Somebody is standing at the other PC, waiting for this one to show up there.
+        let pairing = board.pairing_now();
+        let pause = if pairing { 1 } else if linked { 10 } else { 2 } * 1_000_000_000;
+        if last_look.is_none_or(|(t, p)| now - t > pause || p != pairing) {
+            let beacon = board.beacon(false);
             let (on, port) = (board.listen_on, board.config().port);
-            let sent = everywhere(on, port).into_iter().filter(|a| board.net.send(&beacon, *a)).count();
+            let extra = *board.look_at.lock().unwrap();
+            let all = everywhere(on, port).into_iter().chain(extra);
+            let sent = all.filter(|a| board.net.send(&beacon, *a)).count();
             // Before the socket is open nothing goes out; then try again at once.
             if sent > 0 {
-                last_look = Some(now);
+                last_look = Some((now, pairing));
             }
         }
     }
-    board.net.send_bye(board);
+    board.net.send_byes(board, Goodbye::Closing);
 }
 
 #[cfg(test)]
@@ -310,15 +397,15 @@ mod tests {
     use shackpatch::engine::receiver;
 
     #[test]
-    fn a_cord_gets_only_its_own_line_and_only_from_the_other_pc() {
+    fn a_cord_gets_only_its_own_line_and_only_from_the_pc_on_the_board() {
         let net = Net::default();
-        let peer = SocketAddr::from(([10, 0, 0, 1], 1));
+        let peer = "id1";
         let patch = Patch { from: Source::Line("Mic".into()), to: super::super::config::Dest::Silent };
         let flow = Arc::new(Flow::default());
         let intake = receiver(48_000, 40.0, flow.playout.clone()).0;
         net.add_feed(Feed { patch: patch.clone(), intake, flow: flow.clone() });
         let lines = vec![(5, "Mic".into(), Arc::default()), (6, "Radio".into(), Arc::default())];
-        *net.routes.lock().unwrap() = Routes { from: Some(peer), lines };
+        *net.routes.lock().unwrap() = Routes { sessions: vec![], from: Some(peer.into()), lines };
 
         let (mut feeds, mut routes) = (vec![], Routes::default());
         {
@@ -328,12 +415,12 @@ mod tests {
             assert!(feeds.is_empty());
         }
         net.catch_up(&mut feeds, &mut routes);
-        let mut send = |stream, from| {
+        let mut send = |stream, from: &str| {
             let mut z = shackpatch::packetizer::Packetizer::new(stream, 480, 0.0);
             (0..480).for_each(|_| z.push(0.5, |p| on_audio(&mut feeds, &routes, *p, from, 0)));
             flow.received.load(Relaxed)
         };
-        assert_eq!(send(5, SocketAddr::from(([10, 0, 0, 9], 1))), 0);
+        assert_eq!(send(5, "id9"), 0);
         assert_eq!(send(6, peer), 0);
         assert_eq!(send(5, peer), 1);
         net.remove_feed(&patch);

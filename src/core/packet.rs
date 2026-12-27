@@ -16,8 +16,9 @@
 pub const MAGIC: u32 = u32::from_le_bytes(*b"SHKL");
 pub const VERSION: u8 = 1;
 pub const HEADER_LEN: usize = 32;
-/// Largest payload that avoids IP fragmentation on a 1500-byte MTU (with room for IPv6 headers).
-pub const MAX_SAMPLES: usize = 704;
+/// Largest payload that avoids IP fragmentation on a 1500-byte MTU (with room for IPv6 headers and
+/// for the protection around it, see `secure`).
+pub const MAX_SAMPLES: usize = 680;
 pub const MAX_PACKET: usize = HEADER_LEN + MAX_SAMPLES * 2;
 pub const FLAG_END: u8 = 1;
 
