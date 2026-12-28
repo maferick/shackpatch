@@ -14,7 +14,7 @@ use shackpatch::stats::PlayoutStats;
 
 use super::devices::{Health, Kind, Render, find};
 use super::stalls::Stalls;
-use super::{Pacer, now_ns, stop, stopping, use_audio_priority};
+use super::{Pacer, catch_up, now_ns, stop, stopping, use_audio_priority};
 use crate::{RecvArgs, Sink};
 
 /// Runs the engine inside the sound card callback and notes how late callbacks come.
@@ -71,8 +71,9 @@ pub fn run_clocked(mut render: impl Render, wav: Option<&Path>, stop: impl Fn() 
     let start = now_ns();
     let mut blocks = 0u64;
     while !stop() {
-        let due = start + (blocks + 1) * 10_000_000;
         let now = now_ns();
+        blocks = catch_up(blocks, (now - start) / 10_000_000, 100);
+        let due = start + (blocks + 1) * 10_000_000;
         if now < due {
             sleep(Duration::from_nanos(due - now));
             continue;

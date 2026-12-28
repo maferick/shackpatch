@@ -34,7 +34,7 @@ use windows::core::HSTRING;
 
 use super::board::Board;
 use super::config::random;
-use super::http;
+use super::{fault, http};
 
 /// Set for the program that is started after an update: the event to signal once it is up.
 const UP: &str = "SHACKPATCH_UPDATED";
@@ -81,6 +81,9 @@ enum Wish {
     Install,
 }
 
+/// The same as `Updates::up`, for when nothing else can be trusted.
+static IS_UP: AtomicBool = AtomicBool::new(false);
+
 #[derive(Default)]
 pub struct Updates {
     /// None in a test run without a pretend feed: then nothing is ever asked.
@@ -115,19 +118,19 @@ impl Paths {
         }
         fs::hard_link(&self.program, &self.old).context("cannot keep the old program")?;
         // A virus scanner may still be looking at the new file.
-        again(|| fs::rename(&self.new, &self.program)).inspect_err(|_| {
+        patiently(|| fs::rename(&self.new, &self.program)).inspect_err(|_| {
             let _ = fs::remove_file(&self.old);
         })?;
         Ok(())
     }
 
     fn swap_back(&self) -> Result<()> {
-        Ok(again(|| fs::rename(&self.old, &self.program))?)
+        Ok(patiently(|| fs::rename(&self.old, &self.program))?)
     }
 }
 
 /// Tries for ten seconds.
-fn again(f: impl Fn() -> std::io::Result<()>) -> std::io::Result<()> {
+fn patiently(f: impl Fn() -> std::io::Result<()>) -> std::io::Result<()> {
     let end = Instant::now() + Duration::from_secs(10);
     loop {
         match f() {
@@ -166,6 +169,7 @@ impl Updates {
         if self.up.swap(true, Relaxed) {
             return;
         }
+        IS_UP.store(true, Relaxed);
         if let Ok(name) = std::env::var(UP) {
             unsafe {
                 if let Ok(event) = OpenEventW(EVENT_MODIFY_STATE, false, &HSTRING::from(name)) {
@@ -301,18 +305,25 @@ fn install(board: &Board) -> Result<(), Stage> {
         let _ = fs::remove_file(&paths.new);
         refuse(why)
     };
+    let sum = program.sha256;
     let same = download(feed, v, program, &mut file, |percent| stage(Stage::Getting(percent)));
     drop(file);
-    match same {
+    // It has to be closed for writing before it can run. So it is read again, and from here until it
+    // gets its place nobody can write to it.
+    let same = same.and_then(|same| Ok((same, hold(&paths.new, &sum)?)));
+    let held = match same {
         Err(_) => return Err(clean("The download did not finish. Try again later.")),
-        Ok(false) => return Err(clean("The download does not match GitHub's checksum, so it was not installed.")),
-        Ok(true) => {}
-    }
+        Ok((true, Some(held))) => held,
+        Ok(_) => return Err(clean("The download does not match GitHub's checksum, so it was not installed.")),
+    };
     stage(Stage::Checking);
     if !answers(&paths.new, v) {
+        drop(held);
         return Err(clean("The new version does not run on this PC, so nothing was changed."));
     }
-    if !board.armed().is_empty() {
+    let safe = board.armed().is_empty();
+    drop(held);
+    if !safe {
         let _ = fs::remove_file(&paths.new);
         return Err(Stage::Refused(ARMED.into(), false));
     }
@@ -324,6 +335,23 @@ pub const ARMED: &str = "Set the transmitter to safe first.";
 /// Nobody else can write to it while we do.
 fn create(path: &Path) -> std::io::Result<File> {
     OpenOptions::new().write(true).create(true).truncate(true).share_mode(0).open(path)
+}
+
+/// Opens the file so that nobody can change or replace it, and looks whether it is what it should be.
+fn hold(path: &Path, sum: &[u8; 32]) -> Result<Option<File>> {
+    const FILE_SHARE_READ: u32 = 1;
+    let open = || OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path);
+    let end = Instant::now() + Duration::from_secs(10);
+    let mut file = loop {
+        match open() {
+            // A virus scanner may be looking at it.
+            Err(_) if Instant::now() < end => std::thread::sleep(Duration::from_millis(200)),
+            r => break r?,
+        }
+    };
+    let mut hash = Sha256::new();
+    std::io::copy(&mut file, &mut hash)?;
+    Ok((hash.finalize()[..] == sum[..]).then_some(file))
 }
 
 /// Says whether the file is the one that GitHub gave the checksum of.
@@ -399,8 +427,22 @@ pub fn hand_over(board: &Board) -> Result<()> {
 
 fn start(program: &Path) -> Command {
     let mut c = Command::new(program);
-    c.args(std::env::args_os().skip(1));
+    fault::forget(again_with_arguments(&mut c));
     c
+}
+
+fn again_with_arguments(c: &mut Command) -> &mut Command {
+    c.args(std::env::args_os().skip(1))
+}
+
+/// This program once more, not as part of an update.
+pub fn again(c: &mut Command) -> &mut Command {
+    again_with_arguments(c).env_remove(UP).env_remove(FAILED)
+}
+
+/// This is a new version, and the old one waits to see whether it comes up.
+pub fn on_trial() -> bool {
+    std::env::var_os(UP).is_some() && !IS_UP.load(Relaxed)
 }
 
 /// Starts the program, and waits until its window is up. False if that does not happen.
@@ -456,6 +498,22 @@ mod tests {
         assert!(fs::read(&p.program).unwrap() == before && !p.old.exists());
         child.kill().unwrap();
         child.wait().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_checked_file_cannot_be_changed_or_replaced() {
+        let (dir, p) = folder();
+        fs::write(&p.new, "new").unwrap();
+        let sum = Sha256::digest("new").into();
+        assert!(hold(&p.new, &[0; 32]).unwrap().is_none());
+        let held = hold(&p.new, &sum).unwrap().unwrap();
+        fs::write(dir.join("other"), "other").unwrap();
+        assert!(fs::write(&p.new, "other").is_err());
+        assert!(fs::rename(dir.join("other"), &p.new).is_err() && fs::remove_file(&p.new).is_err());
+        assert_eq!(fs::read(&p.new).unwrap(), b"new");
+        drop(held);
+        fs::rename(&p.new, &p.program).unwrap();
         fs::remove_dir_all(dir).unwrap();
     }
 

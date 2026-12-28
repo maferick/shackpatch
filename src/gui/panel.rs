@@ -717,9 +717,10 @@ impl Window {
         at.dests.insert(r.what.clone(), (rect, look.jack()));
         at.dropped |= t.dropped;
         if t.switch {
-            if armed {
+            // What the user saw when clicking was the frame before this one.
+            if self.saw_armed.contains(&r.what) {
                 self.board.disarm(|d| *d == r.what, "");
-            } else {
+            } else if !armed {
                 self.board.arm(&r.what);
             }
         } else if t.pin {

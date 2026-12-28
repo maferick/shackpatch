@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -32,7 +32,7 @@ use super::station_boards::News;
 use super::transmit::Transmitters;
 use super::tray::Tray;
 use super::update::{self, Updates};
-use super::{now_ns, patching, secret};
+use super::{fault, now_ns, patching, secret};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Why {
@@ -113,12 +113,28 @@ enum Undo {
 
 const UNDO_FOR: Duration = Duration::from_secs(10);
 /// After another PC switched the board, a click on "Arm" may still have been meant for the old one.
+/// And after a transmitter became safe by itself, the click may have been meant to make it safe.
 const ARM_AFTER: Duration = Duration::from_secs(1);
+
+/// How many things to tell wait for somebody to look at the window.
+const MAX_NOTICES: usize = 5;
+/// How long the threads get to end. Whatever hangs must not keep the program from closing.
+const CLOSING: Duration = Duration::from_secs(3);
+
+fn add_notice(list: &mut Vec<String>, text: String) {
+    list.retain(|t| *t != text);
+    list.push(text);
+    if list.len() > MAX_NOTICES {
+        // What happened to a transmitter stays longest.
+        let first = list.iter().position(|t| !t.contains("safe again")).unwrap_or(0);
+        list.remove(first);
+    }
+}
 
 pub struct Board {
     path: PathBuf,
     pub listen_on: IpAddr,
-    config: Mutex<Config>,
+    config: Mutex<Arc<Config>>,
     unsaved: AtomicBool,
     pub link: Mutex<Link>,
     pub seen: Mutex<Seen>,
@@ -130,6 +146,8 @@ pub struct Board {
     /// Stream ids of the lines being sent, by the PC they go to and their label.
     pub sending: Mutex<BTreeMap<(String, String), u32>>,
     transmitters: Transmitters,
+    /// When each of them last became safe by itself.
+    safe_since: Mutex<BTreeMap<Dest, Instant>>,
     /// Sources whose level the window shows.
     pub watch: Mutex<BTreeSet<Source>>,
     /// When the window was last drawn. Hidden or minimized, it is not.
@@ -202,6 +220,7 @@ impl Board {
             cables: Mutex::default(),
             sending: Mutex::default(),
             transmitters: Transmitters::default(),
+            safe_since: Mutex::default(),
             watch: Mutex::default(),
             drawn: AtomicU64::new(0),
             went_safe: Mutex::default(),
@@ -214,7 +233,7 @@ impl Board {
             on_change: OnceLock::new(),
             stop: AtomicBool::new(false),
             wake: Default::default(),
-            config: Mutex::new(config),
+            config: Mutex::new(Arc::new(config)),
         }
     }
 
@@ -248,11 +267,24 @@ impl Board {
         }
         self.stop.store(true, Relaxed);
         self.wake();
+        let end = Instant::now() + CLOSING;
         for t in threads {
-            let _ = t.join();
+            while !t.is_finished() && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if t.is_finished() {
+                let _ = t.join();
+            }
         }
         self.net.close();
-        self.save_if_needed();
+        // The last chance, so not only once.
+        for _ in 0..10 {
+            self.save_if_needed();
+            if !self.unsaved.load(Relaxed) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 
     /// The settings file.
@@ -261,7 +293,7 @@ impl Board {
     }
 
     pub fn stopping(&self) -> bool {
-        self.stop.load(Relaxed)
+        self.stop.load(Relaxed) || fault::down()
     }
 
     pub fn redraw(&self) {
@@ -286,21 +318,33 @@ impl Board {
         *woken = false;
     }
 
-    pub fn config(&self) -> MutexGuard<'_, Config> {
-        self.config.lock().unwrap()
+    /// The settings as they are now. This is a copy, so whoever is slow with it keeps nobody waiting.
+    pub fn config(&self) -> Arc<Config> {
+        self.config.lock().unwrap().clone()
     }
 
-    /// Changes the settings and lets everything react.
-    pub fn change(&self, f: impl FnOnce(&mut Config)) {
-        f(&mut self.config());
+    /// Changes the settings and lets everything react. Whatever depends on something in the settings
+    /// has to look at it in here, because another thread may have changed it since.
+    pub fn change<R>(&self, f: impl FnOnce(&mut Config) -> R) -> R {
+        let result = {
+            let mut c = self.config.lock().unwrap();
+            let result = f(Arc::make_mut(&mut c));
+            // Under the same lock, so that no older settings can open a gate later.
+            self.transmitters.refresh(&c);
+            result
+        };
         self.unsaved.store(true, Relaxed);
         self.wake();
+        result
     }
 
     pub fn save_if_needed(&self) {
         if self.unsaved.swap(false, Relaxed) {
-            let config = self.config().clone();
-            let result = config.save(&self.path);
+            let result = self.config().save(&self.path);
+            if result.is_err() {
+                // Next time then.
+                self.unsaved.store(true, Relaxed);
+            }
             self.seen.lock().unwrap().save_error =
                 result.err().map(|e| format!("Your settings cannot be saved: {e:#}"));
         }
@@ -399,6 +443,7 @@ impl Board {
             Some((Undo::Split(name, was, boards), ..)) => self.use_boards(|c| {
                 c.devices.entry(Source::Capture(name).key()).or_default().split = was;
                 c.boards = boards;
+                c.board = c.board.min(c.boards.len() - 1);
             }),
             None => {}
         }
@@ -490,8 +535,8 @@ impl Board {
     /// Another PC tells what it knows about the station's boards.
     pub fn hear_boards(&self, heard: &Shared) {
         let (news, safe) = {
-            let mut c = self.config();
-            let mut new = c.clone();
+            let mut c = self.config.lock().unwrap();
+            let mut new = Config::clone(&c);
             let Some(news) = new.hear(heard) else { return };
             // Under one lock, so that no sound gets to a transmitter with the new cords, and nobody
             // can arm one in between.
@@ -501,7 +546,7 @@ impl Board {
                 let mut s = self.switched_there.lock().unwrap();
                 *s = (s.0 + 1, Some(Instant::now()));
             }
-            *c = new;
+            *c = Arc::new(new);
             (news, safe)
         };
         self.undo.lock().unwrap().take_if(|(u, ..)| news.switched || matches!(u, Undo::Split(..)));
@@ -528,7 +573,7 @@ impl Board {
             *self.went_safe.lock().unwrap() = Some(text.trim().into());
         }
         if !text.is_empty() {
-            self.notices.lock().unwrap().push(text.trim().into());
+            self.note(text.trim().into());
         }
         self.wake();
         self.learn_lines();
@@ -547,7 +592,7 @@ impl Board {
         }
         self.use_boards(|c| {
             let patches = c.patches().clone();
-            c.boards.push(SavedBoard { name, patches, station: None });
+            c.boards.push(SavedBoard { name, patches, ..SavedBoard::default() });
             c.board = c.boards.len() - 1;
             if for_station {
                 c.share_board(&me);
@@ -575,13 +620,15 @@ impl Board {
     }
 
     pub fn rename_board(&self, name: &str) -> Result<(), String> {
-        let current = self.config().board;
-        let name = self.config().check_name(name, Some(current))?;
-        self.change(|c| match c.board_now().station.clone() {
-            Some(id) => c.set_station_board(&id, &name, Standing::InUse),
-            None => c.boards[current].name = name,
-        });
-        Ok(())
+        self.change(|c| {
+            let current = c.board;
+            let name = c.check_name(name, Some(current))?;
+            match c.board_now().station.clone() {
+                Some(id) => c.set_station_board(&id, &name, Standing::InUse),
+                None => c.boards[current].name = name,
+            }
+            Ok(())
+        })
     }
 
     /// Deletes the board in use. The last one stays.
@@ -589,9 +636,13 @@ impl Board {
         if self.config().boards.len() < 2 {
             return;
         }
-        let (me, i) = (self.me(), self.config().board);
+        let (me, mut i) = (self.me(), 0);
         let mut gone = None;
-        self.use_boards(|c| gone = Some(c.take_board(&me)));
+        self.use_boards(|c| {
+            i = c.board;
+            // Another PC may have removed one since.
+            gone = (c.boards.len() > 1).then(|| c.take_board(&me));
+        });
         match gone {
             Some(SavedBoard { name, station: Some(id), .. }) => {
                 let what = format!("Deleted the board {name} on all PCs.");
@@ -606,7 +657,7 @@ impl Board {
     }
 
     pub fn gate(&self, d: &Dest) -> Arc<AtomicBool> {
-        let c = self.config().clone();
+        let c = self.config.lock().unwrap();
         self.transmitters.gate(d, &c)
     }
 
@@ -616,45 +667,50 @@ impl Board {
 
     pub fn arm(&self, d: &Dest) {
         // The lock is kept until it is done, so that no other PC can change the board in between.
-        let c = self.config();
+        let c = self.config.lock().unwrap();
         if !c.is_transmitter(d) || !c.patches().iter().any(|p| p.to == *d) {
             return;
         }
         if self.switched_there.lock().unwrap().1.is_some_and(|at| at.elapsed() < ARM_AFTER) {
-            self.notices.lock().unwrap().push("Another PC just changed the board. Look at the cords, then arm again.".into());
-            return;
+            return self.note("Another PC just changed the board. Look at the cords, then arm again.".into());
+        }
+        if self.safe_since.lock().unwrap().get(d).is_some_and(|at| at.elapsed() < ARM_AFTER) {
+            return self.note(format!("{} just became safe by itself. Click again if you want to arm it.", c.dest_title(d)));
         }
         self.transmitters.arm(d, &c);
     }
 
     /// Makes transmitters safe, and tells the user why if one of them was armed.
     pub fn disarm(&self, which: impl Fn(&Dest) -> bool, why: &str) {
-        let c = self.config().clone();
-        for d in self.transmitters.disarm(which, &c) {
-            if !why.is_empty() {
-                let text = format!("{} is safe again: {why}.", c.dest_title(&d));
-                self.notices.lock().unwrap().push(text.clone());
-                *self.went_safe.lock().unwrap() = Some(text);
-            }
+        let hit: Vec<(Dest, String)> = {
+            let c = self.config.lock().unwrap();
+            self.transmitters.disarm(which, &c).into_iter().map(|d| (d.clone(), c.dest_title(&d))).collect()
+        };
+        for (d, title) in hit.into_iter().filter(|_| !why.is_empty()) {
+            let text = format!("{title} is safe again: {why}.");
+            self.safe_since.lock().unwrap().insert(d, Instant::now());
+            self.note(text.clone());
+            *self.went_safe.lock().unwrap() = Some(text);
         }
+    }
+
+    fn note(&self, text: String) {
+        add_notice(&mut self.notices.lock().unwrap(), text);
     }
 
     /// An output with a cord in it cannot stop being a transmitter, because that would let the
     /// sound through at once.
     pub fn set_transmitter(&self, d: &Dest, on: bool) {
-        if on || !self.config().patches().iter().any(|p| p.to == *d) {
-            self.device(&d.key(), |x| x.transmit = on);
-            self.disarm(|x| x == d, "");
-        }
+        self.change(|c| {
+            if on || !c.patches().iter().any(|p| p.to == *d) {
+                c.set_device(&d.key(), |x| x.transmit = on);
+                self.transmitters.disarm(|x| x == d, c);
+            }
+        });
     }
 
     pub fn device(&self, key: &str, f: impl FnOnce(&mut DeviceSettings)) {
-        self.change(|c| {
-            f(c.devices.entry(key.into()).or_default());
-            c.devices.retain(|_, d| *d != DeviceSettings::default());
-        });
-        let c = self.config().clone();
-        self.transmitters.refresh(&c);
+        self.change(|c| c.set_device(key, f));
     }
 
     /// Why a line from this PC brings nothing right now.
@@ -685,9 +741,10 @@ impl Board {
         self.pulled_there.lock().unwrap().extend(gone.into_iter().map(|p| (p, now)));
     }
 
-    /// Makes the transmitters safe that this PC had a line to. The others go on.
+    /// Makes the transmitters safe that this PC had a line to, also if something else feeds them: when
+    /// it comes back, its line must not go on the air by itself. The others go on.
     pub fn pc_gone(&self, pc: &str) {
-        let c = self.config().clone();
+        let c = self.config();
         let fed = |d: &Dest| c.patches().iter().any(|p| p.to == *d && matches!(&p.from, Source::Line(id, _) if id == pc));
         self.disarm(fed, &format!("{} has gone", self.pc_name(pc)));
     }
@@ -747,7 +804,7 @@ impl Board {
     }
 
     pub fn tell(&self, text: String) {
-        self.notices.lock().unwrap().push(text);
+        self.note(text);
         self.redraw();
     }
 
@@ -780,11 +837,13 @@ impl Board {
         self.link.lock().unwrap().enter(key, members.clone());
         self.seen.lock().unwrap().key_error = None;
         self.change(|c| {
-            c.station = Some(SavedStation { name, key: protected, members, new_key_by: None });
-            c.unpaired = None;
-            if !keep_boards {
+            if keep_boards {
+                c.shared.start_over(super::station_boards::now_ms());
+            } else {
                 c.part_from_boards();
             }
+            c.station = Some(SavedStation { name, key: protected, members, new_key_by: None });
+            c.unpaired = None;
         });
         self.remember_station();
         self.net.publish_routes(self);
@@ -817,8 +876,8 @@ impl Board {
         self.net.publish_routes(self);
         self.seen.lock().unwrap().key_error = None;
         self.change(|c| {
-            c.station = None;
             c.part_from_boards();
+            c.station = None;
             c.know(&[]);
         });
     }
@@ -1010,7 +1069,8 @@ impl Board {
 
     pub fn ask_firewall(&self) -> Result<()> {
         let verdict = self.seen.lock().unwrap().firewall.unwrap_or(Verdict::NotAllowed);
-        firewall::ask_to_allow(self.config().port, verdict)
+        let port = self.config().port;
+        firewall::ask_to_allow(port, verdict)
     }
 }
 
@@ -1136,7 +1196,7 @@ mod tests {
         assert!(same(&a, &b));
 
         // The settings hold the key, but not readable, and a restart gets it back.
-        let saved = b.config().clone();
+        let saved = Config::clone(&b.config());
         let text = serde_json::to_string(&saved).unwrap();
         let hex: String = a.link.lock().unwrap().key().unwrap().bytes().iter().map(|b| format!("{b:02x}")).collect();
         assert!(text.contains("PI4XYZ") && !text.contains(&hex));
@@ -1283,7 +1343,8 @@ mod tests {
         told(&b);
         a.delete_board();
         talk(&[&a, &b]);
-        assert_eq!((now(&b), names(&b)), (("Contest".into(), 0), vec!["Contest*".into(), "Default".into()]));
+        // Contest was never in use on b, so what is in now goes on there.
+        assert_eq!((now(&b), names(&b)), (("Contest".into(), 1), vec!["Contest*".into(), "Default".into()]));
         assert_eq!(told(&b), "FT8 evening was removed from the station, which uses Contest now.");
         assert_eq!(a.undo_offer().unwrap(), "Deleted the board FT8 evening on all PCs.");
         a.undo();
@@ -1299,7 +1360,7 @@ mod tests {
             assert!(x.config().astray().is_none());
         }
         // The one that went is not brought back by a restart.
-        b.config().settle();
+        b.change(Config::settle);
         assert_eq!(names(&b), ["Default"]);
     }
 
@@ -1314,7 +1375,13 @@ mod tests {
         b.pull(&all, String::new());
         a.share_board(true).unwrap();
         talk(&[&a, &b]);
-        assert_eq!((now(&b), names(&b)), (("FT8".into(), 1), vec!["Default".into(), "FT8*".into()]));
+        // The user of b kept that board apart, so nobody else starts its cords. It stays, next to the
+        // one of the station, which takes over what is in now: nothing.
+        assert_eq!((now(&b), names(&b)), (("FT8".into(), 0), vec!["Default".into(), "FT8*".into(), "ft8 (this PC)".into()]));
+        b.switch_board("ft8 (this PC)");
+        assert_eq!(now(&b).1, 1);
+        b.delete_board();
+        b.back_to_station();
         // A new name that is taken by a board of the PC itself: both stay.
         a.rename_board("Contest").unwrap();
         b.save_board_as("Contest", false).unwrap();
@@ -1366,6 +1433,66 @@ mod tests {
         a.delete_board();
         talk(&[&a, &b]);
         assert!(!gate.load(Relaxed));
+    }
+
+    #[test]
+    fn no_other_pc_starts_the_cords_of_a_board_that_is_not_in_use() {
+        let (a, b) = (in_station("a"), in_station("b"));
+        // b keeps its microphone on a board of its own, and works on another one.
+        b.patch(mic(), Dest::Silent).unwrap();
+        b.save_board_as("Quiet", false).unwrap();
+        let all = b.config().patches().clone();
+        b.pull(&all, String::new());
+        // a publishes that name, picks it, switches to and fro, renames and removes.
+        let running = |b: &Board| now(b).1;
+        a.share_board(true).unwrap();
+        talk(&[&a, &b]);
+        assert_eq!((now(&b), names(&b)), (("Default".into(), 0), vec!["Default (this PC)".into(), "Default*".into(), "Quiet".into()]));
+        a.save_board_as("X", true).unwrap();
+        for name in ["Default", "X", "Default"] {
+            a.switch_board(name);
+            talk(&[&a, &b]);
+            assert_eq!((now(&b).0.as_str(), running(&b)), (name, 0));
+        }
+        a.rename_board("Quiet").unwrap();
+        talk(&[&a, &b]);
+        assert_eq!((now(&b).0.as_str(), running(&b)), ("Quiet", 0));
+        a.delete_board();
+        talk(&[&a, &b]);
+        assert_eq!(running(&b), 0);
+        // The cords are still where b left them.
+        b.switch_board("Default (this PC)");
+        assert_eq!(running(&b), 1);
+        // The one that is in use does become the station's: that starts and stops nothing.
+        let (c, d) = (in_station("c"), in_station("d"));
+        d.patch(mic(), Dest::Silent).unwrap();
+        c.share_board(true).unwrap();
+        talk(&[&c, &d]);
+        assert_eq!((now(&d), names(&d)), (("Default".into(), 1), vec!["Default*".into()]));
+    }
+
+    #[test]
+    fn a_new_key_brings_a_frozen_list_of_boards_back_to_life() {
+        let (a, b) = (in_station("a"), in_station("b"));
+        a.save_board_as("Contest", true).unwrap();
+        a.save_board_as("FT8", true).unwrap();
+        // As version 0.6.0 would have taken it over and kept it.
+        let last = (1u64 << 53) - 1;
+        a.change(|c| {
+            let text = serde_json::to_string(&c.shared).unwrap();
+            let at = c.shared.current().unwrap().at.to_string();
+            c.shared = serde_json::from_str(&text.replace(&at, &last.to_string())).unwrap();
+        });
+        // Nobody takes that over any more.
+        b.hear_boards(&a.config().shared.clone());
+        assert!(b.config().shared.boards().all(|b| b.at < last));
+        a.new_station_key().unwrap();
+        a.rename_board("FT8 evening").unwrap();
+        talk(&[&a, &b]);
+        assert_eq!(now(&b).0, "FT8 evening");
+        a.switch_board("Contest");
+        talk(&[&a, &b]);
+        assert_eq!(now(&b).0, "Contest");
     }
 
     #[test]
@@ -1486,6 +1613,150 @@ mod tests {
         assert_eq!(b.armed(), BTreeSet::from([radio()]));
         b.pc_gone("d");
         assert_eq!(b.armed().len(), 1);
+    }
+
+    /// The power of the other PC fails, while a cord on this PC keeps the same transmitter busy.
+    #[test]
+    fn a_pc_that_vanishes_makes_its_transmitter_safe_although_something_else_feeds_it() {
+        const S: u64 = 1_000_000_000;
+        let (a, b) = (named("a"), named("b"));
+        a.start_station("PI4XYZ").unwrap();
+        a.add_pc().unwrap();
+        pair(&b, &a, &shown(&a));
+        let at = |n: u8| SocketAddr::from(([10, 0, 0, n], 47_000));
+        // What `announce` and `on_member` do, without a network.
+        let step = |now: u64, a_is_on: bool| {
+            for (x, y, from) in [(&a, &b, at(1)), (&b, &a, at(2))] {
+                if x.me() == "a" && !a_is_on {
+                    continue;
+                }
+                let mut out = x.link.lock().unwrap().tick(now);
+                let c = x.config().shared.clone();
+                out.extend(x.link.lock().unwrap().hellos(&BTreeMap::new(), &c, now));
+                for e in x.link.lock().unwrap().silent(now) {
+                    let shackpatch::link::Event::Gone(pc) = e else { panic!() };
+                    x.pc_gone(&pc);
+                }
+                let mut todo: Vec<_> = out.into_iter().map(|(_, d)| (d, true)).collect();
+                while let Some((d, to_y)) = todo.pop() {
+                    let (to, from) = if to_y { (y, from) } else { (x, if from == at(1) { at(2) } else { at(1) }) };
+                    let mut link = to.link.lock().unwrap();
+                    let events = match wire::read(&d) {
+                        Datagram::Message(Kind::Sealed, _) => {
+                            let (sessions, mut plain) = (link.sessions(), vec![0; 65_536]);
+                            let Some((s, n)) = shackpatch::secure::open(&sessions, &d, &mut plain, now) else { continue };
+                            let m = shackpatch::control::Message::decode(&plain[..n]).unwrap();
+                            link.on_message(s, m, from, now)
+                        }
+                        Datagram::Message(kind, body) => link.on_greeting(kind, body, from, now),
+                        _ => vec![],
+                    };
+                    for e in events {
+                        if let shackpatch::link::Event::Send(_, d) = e {
+                            todo.push((d, !to_y));
+                        }
+                    }
+                }
+            }
+        };
+        let start = now_ns();
+        for i in 0..8 {
+            step(start + i * S / 2, true);
+        }
+        let status = |now| b.link.lock().unwrap().status_of("a", now);
+        assert_eq!(status(start + 3 * S), Status::Linked);
+
+        b.set_transmitter(&radio(), true);
+        b.patch(mic(), radio()).unwrap();
+        b.patch(Source::Line("a".into(), "Voice".into()), radio()).unwrap();
+        b.arm(&radio());
+        let gate = b.gate(&radio());
+        told(&b);
+        for i in 8..26 {
+            step(start + i * S / 2, false);
+        }
+        // Nine seconds without a word may still be the network.
+        assert!(gate.load(Relaxed));
+        for i in 26..32 {
+            step(start + i * S / 2, false);
+        }
+        assert!(!gate.load(Relaxed) && b.armed().is_empty());
+        assert!(told(&b).starts_with("Radio is safe again: "));
+        // It comes back, and nothing goes on the air until somebody arms it.
+        for i in 32..44 {
+            step(start + i * S / 2, true);
+        }
+        assert_eq!(status(start + 21 * S), Status::Linked);
+        assert!(!gate.load(Relaxed));
+    }
+
+    #[test]
+    fn a_click_that_came_too_late_does_not_arm() {
+        let (b, gate) = armed_board();
+        told(&b);
+        b.disarm(|_| true, "it was unplugged");
+        b.arm(&radio());
+        assert!(!gate.load(Relaxed) && told(&b).contains("Click again"));
+        b.safe_since.lock().unwrap().insert(radio(), Instant::now() - ARM_AFTER);
+        b.arm(&radio());
+        assert!(gate.load(Relaxed));
+        // Made safe by the user: that is no surprise, and arming again is meant.
+        b.disarm(|_| true, "");
+        b.safe_since.lock().unwrap().clear();
+        b.arm(&radio());
+        assert!(gate.load(Relaxed));
+    }
+
+    /// One thread marks an output as a transmitter while others keep refreshing the gates.
+    #[test]
+    fn a_gate_never_opens_from_older_settings() {
+        let b = board();
+        let gate = b.gate(&radio());
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            for _ in 0..3 {
+                s.spawn(|| {
+                    while !stop.load(Relaxed) {
+                        b.gate(&radio());
+                        b.disarm(|_| false, "");
+                        b.change(|c| c.buffer_ms ^= 1);
+                    }
+                });
+            }
+            for _ in 0..2000 {
+                b.set_transmitter(&radio(), true);
+                for _ in 0..20 {
+                    assert!(!gate.load(Relaxed));
+                    std::hint::spin_loop();
+                }
+                b.set_transmitter(&radio(), false);
+            }
+            stop.store(true, Relaxed);
+        });
+    }
+
+    #[test]
+    fn few_notices_wait_and_the_ones_about_transmitters_stay() {
+        let mut list = vec![];
+        add_notice(&mut list, "Radio is safe again: it was unplugged.".into());
+        for i in 0..100 {
+            add_notice(&mut list, format!("news {i}"));
+            add_notice(&mut list, "the same".into());
+        }
+        assert_eq!(list, ["Radio is safe again: it was unplugged.", "news 97", "news 98", "news 99", "the same"]);
+    }
+
+    #[test]
+    fn what_could_not_be_saved_is_saved_later() {
+        let dir = std::env::temp_dir().join(format!("shackpatch-test-{:x}", super::super::config::random()));
+        let mut b = board();
+        b.path = dir.join("s.json");
+        b.save_if_needed();
+        assert!(b.seen.lock().unwrap().save_error.is_some() && b.unsaved.load(Relaxed));
+        std::fs::create_dir_all(&dir).unwrap();
+        b.save_if_needed();
+        assert!(b.seen.lock().unwrap().save_error.is_none() && !b.unsaved.load(Relaxed) && b.path.exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

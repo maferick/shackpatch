@@ -49,7 +49,7 @@ The same small program runs on every PC. There is nothing to install.
 picture for each step. In short:
 
 1. Download `shackpatch.exe` from the [Releases page](https://github.com/maferick/shackpatch/releases), put it in a
-   folder like Documents on each PC, and double-click it.
+   folder of its own on each PC, such as `Documents\ShackPatch`, and double-click it.
 2. Windows may say it does not know the program: choose **More info**, then **Run anyway**. It
    also asks whether the program may use the network. Allow it on **private** networks, on each PC.
 3. Click **Start a station** on one PC and then **Add a PC**. Type the code it shows on the other PC.

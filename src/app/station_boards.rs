@@ -38,7 +38,7 @@ impl Config {
     /// Takes over what another PC knows about the boards of the station. None if that is nothing new.
     pub fn hear(&mut self, heard: &Shared) -> Option<News> {
         let before = self.shared.clone();
-        if self.station.is_none() || !self.shared.merge(heard) {
+        if self.station.is_none() || !self.shared.merge(heard, now_ms()) {
             return None;
         }
         let (mut switched, removed) = self.settle();
@@ -56,16 +56,26 @@ impl Config {
 
     fn go_to(&mut self, id: &str) {
         if let Some(i) = self.boards.iter().position(|b| b.station.as_deref() == Some(id)) {
-            self.board = i;
+            let had = self.patches().clone();
+            self.start_using(i, had);
+        }
+    }
+
+    /// `had` are the cords that are in now.
+    fn start_using(&mut self, i: usize, had: Vec<Patch>) {
+        self.board = i;
+        let b = &mut self.boards[i];
+        if std::mem::take(&mut b.unused) {
+            b.patches = had;
         }
     }
 
     /// Where to go when the board in use is gone: with the station, or else to a board of this PC.
-    fn go_home(&mut self) {
+    fn go_home(&mut self, had: Vec<Patch>) {
         let current = self.shared.current().map(|b| b.id.clone());
         let with_station = self.boards.iter().position(|b| current.is_some() && b.station == current);
         let own = self.boards.iter().position(|b| b.station.is_none());
-        self.board = with_station.or(own).unwrap_or(0);
+        self.start_using(with_station.or(own).unwrap_or(0), had);
     }
 
     /// Makes the boards here the ones that `shared` names. Tells whether the board in use had to
@@ -89,6 +99,8 @@ impl Config {
                             continue;
                         }
                     }
+                    // It was never used here, so there is nothing to keep.
+                    _ if b.unused => continue,
                     _ => b.station = None,
                 }
             }
@@ -102,16 +114,27 @@ impl Config {
             if boards.iter().any(|b| b.station == id) {
                 continue;
             }
-            // It came back, or this PC has a board with that name, or it is new here. New ones start
-            // with what is in now, so that the sound goes on.
+            // It came back, or this PC has a board that becomes this one, or it is new here.
+            //
+            // A board of this PC only becomes the station's if that starts nothing: it is in use now,
+            // and so is the one of the station. Or it was this station's before. Any other board with
+            // the same name stays what it is, because its user kept it apart, and no other PC may
+            // switch it on.
+            let station = self.station.as_ref().map(|s| &s.name);
+            let current = self.shared.current().is_some_and(|c| c.id == s.id);
+            let fits = |(i, b): (usize, &SavedBoard)| {
+                let same = b.station.is_none() && same_name(&b.name, &s.name);
+                same && (current && at == Some(i) || b.was_of.is_some() && b.was_of.as_ref() == station)
+            };
             if let Some(i) = self.removed.iter().position(|b| b.station == id) {
                 let mut b = self.removed.remove(i);
                 b.patches.retain(|p| self.still_a_source(p));
                 boards.push(SavedBoard { name: s.name.clone(), ..b });
-            } else if let Some(b) = boards.iter_mut().find(|b| b.station.is_none() && same_name(&b.name, &s.name)) {
-                (b.name, b.station) = (s.name.clone(), id);
+            } else if let Some(i) = boards.iter().enumerate().position(fits) {
+                let b = &mut boards[i];
+                (b.name, b.station, b.was_of) = (s.name.clone(), id, None);
             } else {
-                boards.push(SavedBoard { name: s.name.clone(), patches: in_now.clone(), station: id });
+                boards.push(SavedBoard { name: s.name.clone(), station: id, unused: true, ..SavedBoard::default() });
             }
         }
         let shared = &self.shared;
@@ -131,7 +154,7 @@ impl Config {
         self.boards = boards;
         match at {
             Some(i) => self.board = i,
-            None => self.go_home(),
+            None => self.go_home(in_now),
         }
         (at.is_none(), gone)
     }
@@ -146,11 +169,18 @@ impl Config {
         }
     }
 
-    /// The station's boards become boards of this PC only.
+    /// The station's boards become boards of this PC only. Call while the settings still name the
+    /// station: if this PC gets back into it, they are its boards again.
     pub fn part_from_boards(&mut self) {
         self.shared = Shared::default();
         self.removed.clear();
-        self.boards.iter_mut().for_each(|b| b.station = None);
+        let name = self.station.as_ref().map(|s| s.name.clone());
+        // Never the one in use.
+        self.board -= self.boards[..self.board].iter().filter(|b| b.unused).count();
+        self.boards.retain(|b| !b.unused);
+        for b in self.boards.iter_mut().filter(|b| b.station.is_some()) {
+            (b.station, b.was_of) = (None, name.clone());
+        }
     }
 
     /// A name for a board that is not `except`. Err says what is wrong with it.
@@ -177,6 +207,9 @@ impl Config {
 
     /// Gives the board in use to the whole station, which goes to it.
     pub fn share_board(&mut self, me: &str) {
+        if self.board_now().station.is_some() {
+            return;
+        }
         let id = format!("{:016x}", random());
         let name = self.board_now().name.clone();
         self.boards[self.board].station = Some(id.clone());
@@ -193,7 +226,8 @@ impl Config {
 
     /// Uses this board. If it is one of the station, the station goes along.
     pub fn use_board(&mut self, i: usize, me: &str) {
-        self.board = i.min(self.boards.len() - 1);
+        let had = self.patches().clone();
+        self.start_using(i.min(self.boards.len() - 1), had);
         if let Some(id) = self.board_now().station.clone() {
             self.shared.pick_board(&id, me, now_ms());
         }
@@ -220,8 +254,8 @@ impl Config {
             }
             self.settle();
         } else {
-            self.boards.remove(self.board);
-            self.go_home();
+            let had = self.boards.remove(self.board).patches;
+            self.go_home(had);
         }
         b
     }

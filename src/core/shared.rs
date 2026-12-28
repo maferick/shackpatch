@@ -6,7 +6,9 @@
 //! the news arrives, so a PC that was off catches up by itself, and there is no PC in charge.
 //!
 //! "Latest" is by the clock of the PC where it happened, but always later than everything that PC
-//! had heard of. So among PCs that are linked a wrong clock does no harm.
+//! had heard of. So among PCs that are linked a wrong clock does no harm. A time that no clock can
+//! have, wrong or not, is ignored: otherwise one PC could put its changes after everybody else's for
+//! ever.
 
 use std::cmp::Reverse;
 
@@ -22,8 +24,10 @@ pub const MAX_NAME: usize = 30;
 const MOST_TOGETHER: usize = 2 * MAX_BOARDS;
 /// How many boards that ended are remembered, so that a PC that was off does not bring them back.
 const MOST_ENDED: usize = 40;
-/// Later than this is no time (it is the year 287396), and would leave no room for later news.
-const NO_TIME: u64 = 1 << 53;
+/// Hundred years. Nothing counts that is so much later than the clock here. That is far more than any
+/// clock goes wrong, also one that fell back to 1970. This limit moves on with the clock, so that
+/// there is always room for later news.
+const AHEAD_MS: u64 = 100 * 365 * 86_400_000;
 
 /// In this order, the later wins if two PCs changed a board at the same moment.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -137,7 +141,7 @@ impl Shared {
     /// Later than everything known here.
     fn after_all(&self, now_ms: u64) -> u64 {
         let known = self.list.iter().map(|b| b.at).chain(self.pick.iter().map(|p| p.at)).max();
-        now_ms.max(known.map_or(0, |k| k + 1))
+        now_ms.max(known.map_or(0, |k| k.saturating_add(1)))
     }
 
     /// Makes, renames or ends a board, or brings it back.
@@ -153,8 +157,10 @@ impl Shared {
     }
 
     /// Takes over what is later in the list of another PC. True if anything was.
-    pub fn merge(&mut self, other: &Shared) -> bool {
+    pub fn merge(&mut self, other: &Shared, now_ms: u64) -> bool {
         let before = self.clone();
+        let mut other = other.clone();
+        other.no_later_than(now_ms);
         for b in &other.list {
             let room = self.boards().count() < MOST_TOGETHER;
             match self.list.iter_mut().find(|x| x.id == b.id) {
@@ -187,12 +193,27 @@ impl Shared {
                 }
             }
         }
-        let mut ended: Vec<u64> = self.list.iter().filter(|b| b.standing != Standing::InUse).map(|b| b.at).collect();
+        let when = |b: &StationBoard| (Reverse(b.at), b.id.clone());
+        let mut ended: Vec<_> = self.list.iter().filter(|b| b.standing != Standing::InUse).map(when).collect();
         if ended.len() > MOST_ENDED {
-            ended.sort_unstable_by_key(|at| Reverse(*at));
-            let oldest = ended[MOST_ENDED - 1];
-            self.list.retain(|b| b.standing == Standing::InUse || b.at >= oldest);
+            ended.sort_unstable();
+            let last = &ended[MOST_ENDED - 1];
+            self.list.retain(|b| b.standing == Standing::InUse || when(b) <= *last);
         }
+    }
+
+    /// Drops what no clock can have said.
+    pub fn no_later_than(&mut self, now_ms: u64) {
+        let last = now_ms.saturating_add(AHEAD_MS);
+        self.list.retain(|b| b.at <= last);
+        self.pick.take_if(|p| p.at > last);
+    }
+
+    /// For a station that goes on with a new key: nobody else knows this list yet, so it needs no
+    /// history, and whatever times are in it no longer matter.
+    pub fn start_over(&mut self, now_ms: u64) {
+        self.list.retain(|b| b.standing == Standing::InUse);
+        self.list.iter_mut().map(|b| &mut b.at).chain(self.pick.iter_mut().map(|p| &mut p.at)).for_each(|at| *at = now_ms);
     }
 
     /// Makes a list from another PC, or from the settings, fit to use.
@@ -202,8 +223,8 @@ impl Shared {
         for b in &mut self.list {
             b.name = good_name(&b.name);
         }
-        self.list.retain(|b| good_id(&b.id) && !b.name.is_empty() && b.at < NO_TIME);
-        self.pick.take_if(|p| !good_id(&p.board) || p.at >= NO_TIME);
+        self.list.retain(|b| good_id(&b.id) && !b.name.is_empty());
+        self.pick.take_if(|p| !good_id(&p.board));
         if let Some(p) = &mut self.pick {
             crate::wire::tidy(&mut p.by);
         }
@@ -226,10 +247,10 @@ mod tests {
     /// Both ways, and once more, which must change nothing.
     fn meet(a: &mut Shared, b: &mut Shared) {
         let was = a.clone();
-        a.merge(b);
-        b.merge(&was);
+        a.merge(b, 1000);
+        b.merge(&was, 1000);
         assert_eq!(a, b);
-        assert!(!a.merge(b) && !b.merge(a));
+        assert!(!a.merge(b, 1000) && !b.merge(a, 1000));
     }
 
     #[test]
@@ -241,9 +262,9 @@ mod tests {
         let (mut b, mut c) = (a.clone(), a.clone());
         // The clock of b is far behind, but it has heard of the first pick.
         b.pick_board("2", "b", 5);
-        c.merge(&a);
-        c.merge(&b);
-        a.merge(&b);
+        c.merge(&a, 1000);
+        c.merge(&b, 1000);
+        a.merge(&b, 1000);
         assert_eq!((current(&a), current(&c)), (Some("FT8"), Some("FT8")));
         assert_eq!(a, c);
         // Apart, at the same moment: any answer is good if it is the same everywhere.
@@ -294,8 +315,8 @@ mod tests {
         let (mut a, mut b) = (a1, b1);
         a.pick_board("x", "a", 300);
         let mut third = Shared::default();
-        third.merge(&b);
-        third.merge(&a);
+        third.merge(&b, 1000);
+        third.merge(&a, 1000);
         meet(&mut a, &mut b);
         assert_eq!((current(&a), &third), (Some("contest"), &a));
     }
@@ -313,12 +334,13 @@ mod tests {
         }
         wild.pick = Some(Pick { board: "1".into(), at: u64::MAX, by: "x".into() });
         wild.clean();
+        wild.no_later_than(1000);
         assert!(wild.pick.is_none() && names(&wild).iter().all(|n| n.starts_with('B')));
         let mut a = Shared::default();
         a.set("mine", "Mine", InUse, 1);
-        a.merge(&wild);
+        a.merge(&wild, 1000);
         assert!(a.boards().count() <= MOST_TOGETHER && a.full() && a.get("mine").is_some());
-        assert!(!a.merge(&wild));
+        assert!(!a.merge(&wild, 1000));
         for i in 0..200 {
             a.set(&format!("gone{i}"), "Gone", Removed, i);
         }
@@ -327,11 +349,59 @@ mod tests {
         // Still room for something later.
         let last = a.list.iter().map(|b| b.at).max().unwrap();
         a.pick_board("mine", "a", 0);
-        assert!(a.pick.unwrap().at > last && last < NO_TIME);
+        assert!(a.pick.unwrap().at > last && last < 1000);
     }
 
     #[test]
     fn only_new_versions_know_about_it() {
         assert_eq!(["", "0.2.0", "0.3.9", "0.4.0", "0.10.0", "1.0.0"].map(knows_boards), [false, false, false, true, true, true]);
+    }
+
+    #[test]
+    fn a_time_at_the_end_of_all_times_does_not_freeze_the_list() {
+        const NOW: u64 = 1_800_000_000_000;
+        let mut a = Shared::default();
+        a.set("1", "Contest", InUse, NOW);
+        a.set("2", "FT8", InUse, NOW);
+        a.pick_board("1", "a", NOW);
+        let before = a.clone();
+        // The last moment that version 0.6.0 took, and later ones.
+        for at in [(1 << 53) - 1, 1 << 53, u64::MAX, NOW + AHEAD_MS + 1] {
+            let mut wild = before.clone();
+            wild.list.iter_mut().for_each(|b| (b.name, b.at) = (format!("X{}", b.id), at));
+            wild.pick = Some(Pick { board: "2".into(), at, by: "x".into() });
+            assert!(!a.merge(&wild, NOW));
+            assert_eq!(a, before);
+        }
+        // The latest time that does count wins, but not for ever.
+        let mut wild = before.clone();
+        wild.pick = Some(Pick { board: "2".into(), at: NOW + AHEAD_MS, by: "x".into() });
+        let mut b = a.clone();
+        assert!(a.merge(&wild, NOW) && b.merge(&wild, NOW));
+        assert_eq!(current(&a), Some("FT8"));
+        a.pick_board("1", "a", NOW + 5);
+        assert!(b.merge(&a, NOW + 5));
+        assert_eq!(current(&b), Some("Contest"));
+        // A clock that fell back to 1970 still hears the others.
+        let mut old = Shared::default();
+        assert!(old.merge(&before, 0) && old == before);
+        // A new station key starts with a clean list.
+        a.set("2", "FT8", Removed, NOW);
+        a.start_over(NOW + 9);
+        assert_eq!((names(&a), current(&a)), (vec!["Contest"], Some("Contest")));
+        assert!(a.list.iter().all(|b| b.at == NOW + 9) && a.pick.unwrap().at == NOW + 9);
+    }
+
+    #[test]
+    fn boards_that_ended_at_the_same_moment_do_not_pile_up() {
+        let mut a = Shared::default();
+        for round in 0..50 {
+            let mut wild = Shared::default();
+            for i in 0..50 {
+                wild.list.push(StationBoard { id: format!("{round}x{i}"), name: "X".into(), standing: Removed, at: 5 });
+            }
+            a.merge(&wild, 1000);
+        }
+        assert_eq!(a.list.len(), MOST_ENDED);
     }
 }

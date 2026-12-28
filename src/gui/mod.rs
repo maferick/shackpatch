@@ -28,7 +28,7 @@ use crate::app::config::{Config, Dest, Patch, Source};
 use crate::app::firewall::Verdict;
 use crate::app::update::{self, newer};
 use crate::app::tray::{self, Wish};
-use crate::app::{autostart, cpu_seconds, now_ns, single, stalls};
+use crate::app::{autostart, cpu_seconds, fault, now_ns, single, stalls};
 use shackpatch::release::{Feed, Version};
 use details::{Naming, Open};
 use panel::Held;
@@ -53,7 +53,7 @@ pub struct Options {
 
 /// Everything one frame shows, copied so that drawing never holds a lock.
 pub struct Snapshot {
-    config: Config,
+    config: Arc<Config>,
     link: LinkView,
     cables: Cables,
     captures: Vec<String>,
@@ -145,6 +145,10 @@ pub struct Window {
     levels: BTreeMap<String, f32>,
     message: Option<(String, Instant)>,
     start_note: Option<String>,
+    /// Shown until the user has read it.
+    fell: Option<String>,
+    /// The transmitters that the frame before this one showed as armed.
+    saw_armed: BTreeSet<Dest>,
     frames: u64,
     /// Like `frames`, but also counts when there was nothing to draw.
     turns: u64,
@@ -155,7 +159,7 @@ pub struct Window {
 
 impl Snapshot {
     fn take(board: &Board, start_note: &Option<String>) -> Snapshot {
-        let config = board.config().clone();
+        let config = board.config();
         let link = board.link_view();
         let armed = board.armed();
         let cables = board.cables.lock().unwrap().clone();
@@ -225,7 +229,24 @@ impl Window {
     /// Things that need the user's attention, each with the button that solves it.
     fn banners(&mut self, ui: &mut Ui, s: &Snapshot) {
         for p in &s.problems {
-            notice(ui, |ui| ui.label(p));
+            notice(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.add(egui::Label::new(p).wrap())
+            });
+        }
+        if let Some(text) = self.fell.clone() {
+            notice(ui, |ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let r = ui.button("OK");
+                    self.mark("fell:ok", r.rect);
+                    if r.clicked() {
+                        self.fell = None;
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(egui::Label::new(text).wrap());
+                    });
+                });
+            });
         }
         if matches!(s.firewall, Some(Verdict::Blocked | Verdict::NotAllowed)) {
             notice(ui, |ui| {
@@ -243,11 +264,16 @@ impl Window {
 
     fn footer(&mut self, ui: &mut Ui, s: &Snapshot) {
         let c = pal(ui.ctx());
-        let news: Vec<String> = std::mem::take(&mut *self.board.notices.lock().unwrap());
-        if let Some(n) = news.last() {
-            self.say(n);
+        // One after the other, and the last one a bit longer.
+        let next = {
+            let mut waiting = self.board.notices.lock().unwrap();
+            let enough = Duration::from_millis(if waiting.is_empty() { 8000 } else { 2500 });
+            self.message.take_if(|(_, at)| at.elapsed() > enough);
+            (self.message.is_none() && !waiting.is_empty()).then(|| waiting.remove(0))
+        };
+        if let Some(n) = next {
+            self.say(&n);
         }
-        self.message.take_if(|(_, at)| at.elapsed() > Duration::from_secs(8));
         ui.horizontal_centered(|ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let text = RichText::new("Unplug everything").color(c.red_text);
@@ -309,7 +335,8 @@ impl Window {
         for b in &s.config.boards {
             println!("   has {:?} {} with {} cords", b.name, if b.station.is_some() { "of the station" } else { "of its own" }, b.patches.len());
         }
-        println!("   says {:?}", self.message.as_ref().map(|m| &m.0));
+        println!("   says {:?}, then {:?}", self.message.as_ref().map(|m| &m.0), self.board.notices.lock().unwrap());
+        s.problems.iter().chain(&self.fell).for_each(|p| println!("   bar {p:?}"));
         s.report_station();
         s.report_updates();
         let net = &self.board.net;
@@ -387,6 +414,9 @@ impl eframe::App for Window {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        if fault::down() {
+            return;
+        }
         self.follow(ctx);
         self.follow_station(ctx);
         if let Some(title) = self.script.report.take() {
@@ -399,6 +429,11 @@ impl eframe::App for Window {
 
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         self.frames += 1;
+        if fault::down() {
+            // Nothing else can be trusted now. This is there for a moment, or behind a message.
+            ui.label("Something went wrong. ShackPatch is starting again.");
+            return;
+        }
         if self.pace.hidden() {
             self.pace.drew(false);
             return;
@@ -437,6 +472,7 @@ impl eframe::App for Window {
             }
         });
         self.explain(ui.ctx());
+        self.saw_armed = s.armed;
     }
 }
 
@@ -446,7 +482,9 @@ pub fn run(o: Options) -> Result<()> {
         None => Config::default_path()?,
     };
     let key = single::key(&path);
-    let Some(claim) = single::claim(&key, !o.in_tray)? else {
+    fault::watch(o.test);
+    let claim = if fault::fell() { single::claim_next(&key) } else { single::claim(&key, !o.in_tray) };
+    let Some(claim) = claim? else {
         println!("ShackPatch is already running with these settings.");
         return Ok(());
     };
@@ -457,7 +495,7 @@ pub fn run(o: Options) -> Result<()> {
         t => t.as_ref().and_then(|t| Feed::pretend(t.update_feed.as_ref()?)),
     };
     // After an update the same arguments come back, but a test goes on with another script.
-    let after = |p: &PathBuf| if update::after_update() { p.with_extension("after.txt") } else { p.clone() };
+    let after = |p: &PathBuf| if update::after_update() || fault::fell() { p.with_extension("after.txt") } else { p.clone() };
     let script = match (&o.script.as_ref().map(after), &o.screenshot) {
         (Some(p), _) => {
             let _ = std::fs::remove_file(script::log_file(p));
@@ -475,14 +513,16 @@ pub fn run(o: Options) -> Result<()> {
     crate::app::keep_pace();
     let (board, threads) = Board::start(path, config, listen_on, feed);
     let icon = tray::start(&board, &key);
-    let end = |board: &Board| {
+    let end = |board: &Arc<Board>| {
+        let b = board.clone();
+        let _limit = fault::limit(Duration::from_secs(10), move || b.updates.closing.load(Relaxed));
         board.shut_down(threads);
         board.tray.end(icon);
         // The next program may use the settings now.
         drop(claim);
     };
     // After an update there is something to say, and also when the settings were damaged.
-    if o.in_tray && !update::after_update() && start_note.is_none() {
+    if o.in_tray && !update::after_update() && !fault::fell() && start_note.is_none() {
         board.updates.is_up();
         if !o.test {
             autostart::renew();
@@ -554,6 +594,8 @@ pub fn run(o: Options) -> Result<()> {
                 levels: BTreeMap::new(),
                 message: None,
                 start_note,
+                fell: fault::note(),
+                saw_armed: BTreeSet::new(),
                 frames: 0,
                 turns: 0,
                 pace,

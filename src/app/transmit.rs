@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use super::config::{Config, Dest};
 use super::devices::Render;
+use super::fault;
 use super::patching::Peak;
 
 #[derive(Default)]
@@ -82,7 +83,7 @@ impl<R: Render> Gated<R> {
 
 impl<R: Render> Render for Gated<R> {
     fn begin_block(&mut self) {
-        self.open = self.gate.load(Relaxed);
+        self.open = self.gate.load(Relaxed) && !fault::down();
         self.inner.begin_block();
     }
 

@@ -78,7 +78,7 @@ impl Packet {
         out[24..28].copy_from_slice(&self.sample_rate.to_le_bytes());
         out[28..30].copy_from_slice(&frames.to_le_bytes());
         out[30..32].fill(0);
-        for (dst, s) in out[HEADER_LEN..].chunks_exact_mut(2).zip(self.samples()) {
+        for (dst, s) in out[HEADER_LEN..].as_chunks_mut::<2>().0.iter_mut().zip(self.samples()) {
             dst.copy_from_slice(&s.to_le_bytes());
         }
         HEADER_LEN + self.len * 2
@@ -108,7 +108,7 @@ impl Packet {
             return Err(DecodeError::BadLength);
         }
         let mut samples = [0i16; MAX_SAMPLES];
-        for (s, c) in samples.iter_mut().zip(b[HEADER_LEN..].chunks_exact(2)) {
+        for (s, c) in samples.iter_mut().zip(b[HEADER_LEN..].as_chunks::<2>().0) {
             *s = i16::from_le_bytes([c[0], c[1]]);
         }
         Ok(Packet {

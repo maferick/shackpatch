@@ -39,7 +39,7 @@ pub fn protect(secret: &[u8]) -> Result<String> {
 }
 
 pub fn unprotect(text: &str) -> Result<Zeroizing<Vec<u8>>> {
-    ensure!(text.is_ascii() && text.len() % 2 == 0, "the station key is damaged");
+    ensure!(text.is_ascii() && text.len().is_multiple_of(2), "the station key is damaged");
     let bytes: Vec<u8> = (0..text.len())
         .step_by(2)
         .map(|i| u8::from_str_radix(&text[i..i + 2], 16))

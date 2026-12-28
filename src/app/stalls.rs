@@ -24,7 +24,11 @@ static ALL: Mutex<Vec<(&str, Weak<Record>)>> = Mutex::new(vec![]);
 impl Stalls {
     pub fn new(thread: &'static str) -> Stalls {
         let record = Arc::new(Record::default());
-        ALL.lock().unwrap().push((thread, Arc::downgrade(&record)));
+        let mut all = ALL.lock().unwrap();
+        // Each cord makes one, so those that ended must not stay.
+        all.retain(|(_, r)| r.strong_count() > 0);
+        all.push((thread, Arc::downgrade(&record)));
+        drop(all);
         Stalls { last: now_ns(), record }
     }
 

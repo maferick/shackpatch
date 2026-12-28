@@ -19,6 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, w};
 
 use super::board::Board;
+use super::fault;
 use super::tray_icon::{Mark, draw, png};
 use super::update::newer;
 
@@ -185,7 +186,7 @@ struct Facts {
 
 impl Facts {
     fn of(board: &Board) -> Facts {
-        let config = board.config().clone();
+        let config = board.config();
         let view = board.link_view();
         let seen = board.seen.lock().unwrap();
         let needed = |id: &String| config.patches().iter().any(|p| p.pc() == Some(id));
@@ -288,6 +289,9 @@ impl Icon {
 
     /// Brings the icon up to date with the board.
     fn refresh(&self) {
+        if fault::down() {
+            return;
+        }
         let tray = &self.board.tray;
         let facts = Facts::of(&self.board);
         let now = facts.show();
@@ -390,7 +394,9 @@ extern "system" fn on_message(window: HWND, message: u32, w: WPARAM, l: LPARAM) 
     match message {
         WM_TIMER => icon.refresh(),
         BALLOON => {
-            if let Some(text) = icon.board.tray.balloon.lock().unwrap().take() {
+            // Not in one line, which would keep the lock while Windows shows it.
+            let text = icon.board.tray.balloon.lock().unwrap().take();
+            if let Some(text) = text {
                 icon.balloon(&text);
             }
         }
@@ -435,6 +441,18 @@ extern "system" fn on_message(window: HWND, message: u32, w: WPARAM, l: LPARAM) 
     LRESULT(0)
 }
 
+/// The window of the icon, for `remove_icon`.
+static ICON_WINDOW: AtomicIsize = AtomicIsize::new(0);
+
+/// For when the program ends without closing: otherwise the icon stays until the mouse touches it.
+pub fn remove_icon() {
+    let window = HWND(ICON_WINDOW.swap(0, SeqCst) as *mut c_void);
+    if !window.is_invalid() {
+        let d = NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: window, uID: 1, ..Default::default() };
+        let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &d) };
+    }
+}
+
 /// Puts up the icon. `key` stands for the settings file, see `single`.
 pub fn start(board: &Arc<Board>, key: &str) -> JoinHandle<()> {
     let (board, key) = (board.clone(), HSTRING::from(key));
@@ -453,6 +471,7 @@ pub fn start(board: &Arc<Board>, key: &str) -> JoinHandle<()> {
         let icon = Rc::new(Icon { board: board.clone(), window, picture: RefCell::default(), told: RefCell::default() });
         ICON.with(|i| *i.borrow_mut() = Some(icon.clone()));
         board.tray.window.store(window.0 as isize, SeqCst);
+        ICON_WINDOW.store(window.0 as isize, SeqCst);
         icon.refresh();
         SetTimer(Some(window), 1, 500, None);
         let mut m = MSG::default();
@@ -460,6 +479,7 @@ pub fn start(board: &Arc<Board>, key: &str) -> JoinHandle<()> {
             DispatchMessageW(&m);
         }
         board.tray.window.store(0, SeqCst);
+        ICON_WINDOW.store(0, SeqCst);
     };
     std::thread::Builder::new().name("tray".into()).spawn(run).expect("thread")
 }

@@ -250,6 +250,8 @@ impl Playout {
     }
 
     /// Next output sample at the sink's rate. Silence while there is nothing to play.
+    // Not an iterator: it never ends.
+    #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> f32 {
         let Playout { jitter, resampler, stats, playing, ended, declick, in_gap, .. } = self;
         resampler.next(|| {
@@ -520,6 +522,33 @@ mod tests {
         assert_eq!(s.underruns(), 1);
         let level = mean(&s.fill_ms[s.fill_ms.len() - 500..]);
         assert!((level - 40.0).abs() < 4.0, "{level}");
+    }
+
+    #[test]
+    fn a_night_of_sleep_ends_in_the_usual_delay() {
+        // The clock jumps eight hours on both PCs, in the middle of the sound.
+        const NIGHT: u64 = 8 * 3600 * 1_000_000_000;
+        let mut s = Sim::new(40.0, 0.0, 2.0, 40.0);
+        s.packets.sort_by_key(|p| p.0);
+        let mut packets = s.packets.clone().into_iter().peekable();
+        let mut quiet = 0;
+        for block in 1..3900u64 {
+            let before = block * 10_000_000;
+            let jump = if block > 1000 { NIGHT } else { 0 };
+            while let Some((at, p)) = packets.next_if(|(at, _)| *at <= before) {
+                s.intake.on_packet(p, at + jump);
+            }
+            s.playout.begin_block(before + jump);
+            let loudest = (0..480).map(|_| s.playout.next().abs()).fold(0.0, f32::max);
+            quiet += u32::from(block > 100 && loudest < 0.1);
+            let fill = s.stats.fill.take();
+            if block > 2000 {
+                let ms = fill.unwrap().1 / 48.0;
+                assert!((20.0..60.0).contains(&ms), "{ms} ms at block {block}");
+                assert!(s.stats.milli_ppm.load(Relaxed).abs() < 100_000);
+            }
+        }
+        assert!(quiet < 30, "{quiet} silent blocks");
     }
 
     #[test]

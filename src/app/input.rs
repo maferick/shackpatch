@@ -10,7 +10,7 @@ use shackpatch::resample::Resampler;
 
 use super::config::Channel;
 use super::devices::{Endpoint, Health};
-use super::now_ns;
+use super::{catch_up, now_ns};
 use super::program::Program;
 
 /// The channel choice, readable from the audio thread.
@@ -78,6 +78,7 @@ impl Input {
         match self {
             Input::Tone { hz, rate, start_ns, made } => {
                 let due = (now_ns.saturating_sub(*start_ns) as f64 * 1e-9 * *rate) as u64;
+                *made = catch_up(*made, due, WIRE_RATE as u64);
                 if *made >= due {
                     return None;
                 }
@@ -115,6 +116,20 @@ impl Input {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn after_a_night_of_sleep_the_tone_goes_on_from_now() {
+        const S: u64 = 1_000_000_000;
+        let mut tone = Input::tone(1000.0, 0.0);
+        let Input::Tone { start_ns, .. } = &mut tone else { panic!() };
+        *start_ns = 0;
+        let mut made = |now| std::iter::from_fn(|| tone.next(now)).take(200_000).count();
+        assert_eq!((made(S / 100), made(S / 100)), (480, 0));
+        // Half a second is made up for, so that nothing is missing.
+        assert_eq!(made(S / 2), 24_000 - 480);
+        let night = 8 * 3600 * S;
+        assert!(made(night) == 0 && made(night + S / 100) == 480);
+    }
 
     #[test]
     fn channel_choice() {

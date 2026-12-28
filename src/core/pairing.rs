@@ -25,7 +25,7 @@ use zeroize::Zeroizing;
 
 use crate::link::MAX_PCS;
 use crate::secure::{StationKey, noise, random_bytes, read, write};
-use crate::wire::{self, Kind, tidy};
+use crate::wire::{self, Kind, good_id, tidy};
 
 pub const CODE_LASTS_NS: u64 = 120_000_000_000;
 pub const TRIES: u8 = 3;
@@ -93,10 +93,8 @@ impl Welcome {
         let (key, json) = b.split_at_checked(32)?;
         let Details { mut station, mut members } = serde_json::from_slice(json).ok()?;
         tidy(&mut station);
-        for m in &mut members {
-            tidy(&mut m.id);
-            tidy(&mut m.name);
-        }
+        members.retain(|m| good_id(&m.id));
+        members.iter_mut().for_each(|m| tidy(&mut m.name));
         Some(Welcome { key: StationKey::from_bytes(key)?, station, members })
     }
 }
@@ -197,7 +195,7 @@ impl Host {
             (Kind::PairAsk, Some(i)) => Some(self.runs[i].answer.clone()),
             (Kind::PairAsk, None) => {
                 let (theirs, id) = rest.split_at_checked(SPAKE)?;
-                let id = std::str::from_utf8(id).ok()?;
+                let id = std::str::from_utf8(id).ok().filter(|id| good_id(id))?;
                 // Another member may have let one in since this code was made.
                 if welcome.members.len() >= MAX_PCS && !welcome.members.iter().any(|m| m.id == id) {
                     return Some(message(Kind::PairNo, number, &[Refusal::Full as u8]));
@@ -221,8 +219,9 @@ impl Host {
                     Some(name) => {
                         let mut name = String::from_utf8_lossy(&name).into_owned();
                         tidy(&mut name);
+                        let sealed = write(&mut state, &welcome.encode())?;
                         self.added = Some(name);
-                        message(Kind::PairWelcome, number, &write(&mut state, &welcome.encode()))
+                        message(Kind::PairWelcome, number, &sealed)
                     }
                     None => {
                         self.tries_left -= 1;
@@ -291,7 +290,7 @@ impl Join {
                 let Some(strong) = finish(state, rest) else { return Some(Err(Refusal::NoAnswer)) };
                 let prologue = prologue(&self.number, &self.ask, rest);
                 let mut state = noise(&strong, &prologue).build_initiator().ok()?;
-                self.last = message(Kind::PairProve, &self.number, &write(&mut state, self.name.as_bytes()));
+                self.last = message(Kind::PairProve, &self.number, &write(&mut state, self.name.as_bytes())?);
                 self.sent_ns = None;
                 self.step = Some(Step::Proved(Box::new(state)));
                 None
@@ -464,6 +463,27 @@ mod tests {
         assert_eq!(ask(&mut host(), &mut join("123456", 0), &full), (Kind::PairNo, Some(Refusal::Full)));
         full.members[3].id = "n".into();
         assert_eq!(ask(&mut host(), &mut join("123456", 0), &full), (Kind::PairAnswer, None));
+    }
+
+    #[test]
+    fn an_id_that_is_far_too_long_is_refused_and_harms_nobody() {
+        let mut h = host();
+        for id in ["n".repeat(60_000), String::new()] {
+            let mut j = Join::new("123456", &id, "NEW", "h", ([10, 0, 0, 1], 1).into(), 0);
+            assert!(h.on_message(Kind::PairAsk, parts(&j.tick(0).unwrap().unwrap()).1, &welcome(), 0).is_none());
+        }
+        // Even if one was on the list, there is no answer and no panic, and the code still works.
+        let mut wild = welcome();
+        wild.members.push(SavedMember { id: "x".repeat(66_000), name: "X".into(), address: None });
+        let mut j = join("123456", 0);
+        for _ in 0..2 {
+            let d = j.tick(S).unwrap().unwrap();
+            if let Some(answer) = h.on_message(parts(&d).0, parts(&d).1, &wild, 0) {
+                assert!(j.on_message(parts(&answer).0, parts(&answer).1).is_none());
+            }
+        }
+        assert!(h.waiting(0));
+        assert!(play(&mut h, &mut join("123456", 0), 0, |_| false).is_ok());
     }
 
     #[test]

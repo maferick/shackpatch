@@ -60,7 +60,8 @@ such as "Contest". Each PC has its own cords on it. Pick it on any PC, and all P
 1. On any PC, click **Board**, then **Save as new**. Type a name, tick **For the whole station**, and click
    **Save**. For a board you have already, tick **Use ... for the whole station** in the same menu.
 2. All PCs are on the new board now. It starts with the cords each PC had in, so the sound goes on.
-   If a PC has a board with that name already, it uses that one.
+   If a PC was using a board with that name, that one becomes the station's. Another board with that name
+   stays apart, as **... (this PC)**, so nobody else can switch it on.
 3. Go to each PC and arrange its cords. They are kept on that PC only.
 
 Good to know:

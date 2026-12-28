@@ -150,10 +150,10 @@ impl Window {
     }
 
     pub fn allow_button(&mut self, ui: &mut Ui) {
-        let r = ui.button("Allow ShackPatch on this network");
+        let r = ui.button("Let other PCs in");
         self.mark("allow", r.rect);
         let r = r.on_hover_text(
-            "Windows asks for your permission. Only PCs on your own network get access, and only to ShackPatch.",
+            "Windows asks for your permission. Then PCs on the same network as this one can reach ShackPatch, and nothing else here. On a laptop that also goes for other places where you use it.",
         );
         if r.clicked()
             && let Err(e) = self.board.ask_firewall()

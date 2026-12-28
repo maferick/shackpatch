@@ -5,11 +5,12 @@
 //! number every time it starts.
 
 use std::collections::{BTreeSet, VecDeque};
+use std::mem::ManuallyDrop;
 use std::sync::OnceLock;
-use std::sync::mpsc::{Sender, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use shackpatch::WIRE_RATE;
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Media::Audio::*;
@@ -20,6 +21,7 @@ use windows::Win32::System::Variant::VT_BLOB;
 use windows::core::{IUnknown, Interface, Ref, implement};
 
 use super::cables::known_as;
+use super::BACKLOG_NS;
 use super::taps::Pair;
 
 /// How often to look for copies that started or stopped.
@@ -107,7 +109,9 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for Ready_Impl {
 fn open(pid: u32) -> Result<IAudioClient> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
+        // Not on the stack: Windows does not say how long it needs these, so if it does not answer they
+        // stay for ever.
+        let mut params = Box::new(AUDIOCLIENT_ACTIVATION_PARAMS {
             ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
             Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
                 ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
@@ -115,17 +119,19 @@ fn open(pid: u32) -> Result<IAudioClient> {
                     ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
                 },
             },
-        };
-        let blob = BLOB { cbSize: size_of_val(&params) as u32, pBlobData: (&raw mut params).cast() };
+        });
+        let blob = BLOB { cbSize: size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32, pBlobData: (&raw mut *params).cast() };
         let inner = PROPVARIANT_0_0 { vt: VT_BLOB, Anonymous: PROPVARIANT_0_0_0 { blob }, ..Default::default() };
         // PROPVARIANT frees what it points to when dropped, and `params` is not Windows' to free.
-        let variant = std::mem::ManuallyDrop::new(PROPVARIANT {
-            Anonymous: PROPVARIANT_0 { Anonymous: std::mem::ManuallyDrop::new(inner) },
-        });
+        let variant = Box::new(ManuallyDrop::new(PROPVARIANT { Anonymous: PROPVARIANT_0 { Anonymous: ManuallyDrop::new(inner) } }));
         let (tx, rx) = channel();
         let ready: IActivateAudioInterfaceCompletionHandler = Ready(tx).into();
-        let op = ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, &IAudioClient::IID, Some(&*variant), &ready)?;
-        rx.recv_timeout(Duration::from_secs(5)).context("Windows did not answer")?;
+        let op = ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, &IAudioClient::IID, Some(&**variant), &ready)?;
+        if rx.recv_timeout(Duration::from_secs(5)).is_err() {
+            Box::leak(params);
+            Box::leak(variant);
+            bail!("Windows did not answer");
+        }
         let (mut result, mut client) = (Default::default(), None::<IUnknown>);
         op.GetActivateResult(&mut result, &mut client)?;
         result.ok()?;
@@ -208,6 +214,8 @@ impl Drop for Copy {
 pub struct Program {
     name: String,
     copies: Vec<Copy>,
+    /// Copies that another thread is opening, because Windows may take seconds for that.
+    opening: Vec<(u32, Receiver<Result<Copy>>)>,
     looked: Instant,
     /// Until when there is sound, or silence instead.
     done_ns: u64,
@@ -217,45 +225,68 @@ pub struct Program {
 impl Program {
     pub fn open(name: &str, now_ns: u64) -> Result<Program> {
         ensure!(works(), "this Windows cannot take the sound of one program");
-        let mut p = Program { name: name.into(), copies: vec![], looked: Instant::now(), done_ns: now_ns, glitches: 0 };
-        p.look()?;
+        // The thread that uses what another one opened has to be known to Windows too.
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let mut p = Program { name: name.into(), copies: vec![], opening: vec![], looked: Instant::now(), done_ns: now_ns, glitches: 0 };
+        p.look();
         Ok(p)
     }
 
-    fn look(&mut self) -> Result<()> {
-        self.looked = Instant::now();
-        let now = || copies(&self.name, &processes(), std::process::id());
-        let running = now();
-        self.copies.retain(|c| running.contains(&c.pid));
-        for pid in running {
-            if self.copies.iter().any(|c| c.pid == pid) {
-                continue;
-            }
-            match Copy::new(pid) {
-                Ok(c) => self.copies.push(c),
-                // It may have ended just now.
-                Err(e) if now().contains(&pid) => return Err(e),
-                Err(_) => {}
-            }
-        }
-        Ok(())
+    fn running(&self) -> Vec<u32> {
+        copies(&self.name, &processes(), std::process::id())
     }
 
-    /// Follows copies that start and stop. Not for a place where time matters.
+    fn look(&mut self) {
+        self.looked = Instant::now();
+        let running = self.running();
+        self.copies.retain(|c| running.contains(&c.pid));
+        self.opening.retain(|(pid, _)| running.contains(pid));
+        for pid in running {
+            if self.copies.iter().any(|c| c.pid == pid) || self.opening.iter().any(|(p, _)| *p == pid) {
+                continue;
+            }
+            let (tx, rx) = channel();
+            std::thread::spawn(move || tx.send(Copy::new(pid)));
+            self.opening.push((pid, rx));
+        }
+    }
+
+    /// Follows copies that start and stop. An error if there is one, and none can be heard.
     pub fn check(&mut self) -> Result<()> {
-        if self.looked.elapsed() > LOOK { self.look() } else { Ok(()) }
+        if self.looked.elapsed() > LOOK {
+            self.look();
+        }
+        let mut refused = None;
+        for (pid, rx) in std::mem::take(&mut self.opening) {
+            match rx.try_recv() {
+                Ok(Ok(c)) => self.copies.push(c),
+                Ok(Err(e)) => refused = Some((pid, e)),
+                Err(_) => self.opening.push((pid, rx)),
+            }
+        }
+        match refused {
+            // It may have ended just now. And one that cannot be heard is tried again at the next look,
+            // without taking the sound of the others away.
+            Some((pid, e)) if self.copies.is_empty() && self.running().contains(&pid) => Err(e),
+            _ => Ok(()),
+        }
     }
 
     /// The next frame, or None if it is not there yet. The first copy sets the pace. Without any
     /// there is silence.
     pub fn next(&mut self, now_ns: u64) -> Option<Pair> {
         if self.copies.first().is_some_and(|c| c.waiting.is_empty()) {
-            for (i, c) in self.copies.iter_mut().enumerate() {
-                // An error means that the copy has ended, and `look` will notice.
-                self.glitches += c.fetch().unwrap_or(0);
-                let over = if i == 0 { 0 } else { c.waiting.len().saturating_sub(LONGEST) };
+            let mut first = true;
+            self.copies.retain_mut(|c| {
+                // After an error nothing comes any more: the program has ended, or Windows started its
+                // sound again. If the program still runs, `look` opens it again.
+                let Ok(glitches) = c.fetch() else { return false };
+                self.glitches += glitches;
+                let over = if first { 0 } else { c.waiting.len().saturating_sub(LONGEST) };
+                first = false;
                 c.waiting.drain(..over);
-            }
+                true
+            });
         }
         let mut mix: Option<Pair> = None;
         if self.copies.first().is_some_and(|c| !c.waiting.is_empty()) {
@@ -264,17 +295,40 @@ impl Program {
                 mix = Some([l + f[0], r + f[1]]);
             }
             self.done_ns = now_ns;
-        } else if self.done_ns + PATIENCE_NS < now_ns {
-            self.done_ns += 1_000_000_000 / WIRE_RATE as u64;
+        } else if silence_due(&mut self.done_ns, now_ns) {
             mix = Some([0.0; 2]);
         }
         mix
     }
 }
 
+/// Whether a sample of silence has to be made, when there is sound until `done_ns`.
+fn silence_due(done_ns: &mut u64, now_ns: u64) -> bool {
+    let until = now_ns.saturating_sub(PATIENCE_NS);
+    if until.saturating_sub(*done_ns) > BACKLOG_NS {
+        // This PC slept. There is no point in making up for the hours.
+        *done_ns = until;
+    }
+    let due = *done_ns < until;
+    *done_ns += if due { 1_000_000_000 / WIRE_RATE as u64 } else { 0 };
+    due
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn after_a_night_of_sleep_silence_goes_on_from_now() {
+        const S: u64 = 1_000_000_000;
+        let mut done = 0;
+        let mut made = |now| (0..200_000).take_while(|_| silence_due(&mut done, now)).count();
+        assert_eq!(made(PATIENCE_NS), 0);
+        assert_eq!(made(PATIENCE_NS + S / 100), 481);
+        let night = 8 * 3600 * S;
+        assert_eq!(made(night), 0);
+        assert_eq!(made(night + S / 100), 481);
+    }
 
     fn all(list: &[(u32, u32, &str)]) -> Vec<Process> {
         list.iter().map(|(pid, parent, file)| Process { pid: *pid, parent: *parent, file: file.to_string() }).collect()

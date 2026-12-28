@@ -413,6 +413,7 @@ impl Window {
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
 
     use shackpatch::link::Status;
     use shackpatch::wire::Age;
@@ -435,7 +436,7 @@ mod tests {
         config.boards[0].patches = cords.into_iter().map(|(from, to)| Patch { from, to }).collect();
         let names = |v: &[End]| v.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
         Snapshot {
-            config,
+            config: config.into(),
             link: LinkView {
                 station: None,
                 members: vec![],
@@ -512,7 +513,7 @@ mod tests {
         let gone = pc(&[], vec![(out(), radio())]);
         assert_eq!(gone.inputs().shown[0].tag, Some(Tag::Cable));
         let mut s = pc(&["A", "B"], vec![]);
-        s.config.chosen = true;
+        Arc::make_mut(&mut s.config).chosen = true;
         assert_eq!(Snapshot::more_text(&s.inputs(), "input"), "2 more inputs, virtual cables");
     }
 
@@ -521,8 +522,8 @@ mod tests {
         let mut s = pc(&["A"], vec![]);
         assert!(s.easier(&s.cables.list[0]).ends_with("Look below the inputs, in \"Sound from programs, no cable needed\"."));
         s.cables.list[0].players.push(User { name: "WSJT-X".into(), pid: 1, active: true, volume: 100 });
-        s.config.devices.entry(Source::Capture(program_input("WSJT-X")).key()).or_default().pinned = true;
-        s.config.chosen = true;
+        Arc::make_mut(&mut s.config).devices.entry(Source::Capture(program_input("WSJT-X")).key()).or_default().pinned = true;
+        Arc::make_mut(&mut s.config).chosen = true;
         assert_eq!(s.easier(&s.cables.list[0]), "Easier, and without a cable: \"Sound from WSJT-X\". It is on the board already.");
     }
 
@@ -532,7 +533,7 @@ mod tests {
         let mut s = pc(&[], vec![]);
         let mut t = Talker { name: "WSJT-X".into(), copies: 1, plays_on: vec!["Speakers (Radio)".into()], volume: 100 };
         assert_eq!(s.program_line(&t), ("Plays to Speakers now".into(), false));
-        s.config.devices.entry(radio.key()).or_default().transmit = true;
+        Arc::make_mut(&mut s.config).devices.entry(radio.key()).or_default().transmit = true;
         assert_eq!(s.program_line(&t), ("Plays to Speakers by itself too".into(), true));
         t.plays_on.clear();
         t.volume = 0;
@@ -546,7 +547,7 @@ mod tests {
         assert!(!story(&s).contains("on air"));
         let tx = Dest::Playback("Speakers (Radio)".into());
         s = pc(&["A"], vec![(Source::Capture("CABLE-A Output (VB-Audio Cable A)".into()), tx.clone())]);
-        s.config.devices.entry(tx.key()).or_default().transmit = true;
+        Arc::make_mut(&mut s.config).devices.entry(tx.key()).or_default().transmit = true;
         assert!(story(&s).contains("They go on air when Speakers is armed."));
     }
     #[test]

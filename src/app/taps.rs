@@ -20,7 +20,7 @@ use super::devices::{Health, Kind, find_exact};
 use super::patching::{FRAME, Peak};
 use super::program::Program;
 use super::stalls::Stalls;
-use super::{now_ns, use_audio_priority};
+use super::{catch_up, now_ns, use_audio_priority};
 
 /// Left and right.
 pub type Pair = [f32; 2];
@@ -142,6 +142,8 @@ enum Origin {
         samples: Consumer<Pair>,
         /// None when the device already runs at 48 kHz, so samples pass through untouched.
         resamplers: Option<[Resampler; 2]>,
+        /// What the right one still has to take.
+        right: VecDeque<f32>,
         health: Arc<Health>,
         dropped: Arc<AtomicU64>,
         _streams: Vec<cpal::Stream>,
@@ -185,19 +187,19 @@ impl Origin {
         })?);
         let resamplers = (rate != WIRE_RATE).then(|| [(); 2].map(|_| Resampler::new(rate, WIRE_RATE)));
         let channels = endpoint.channels();
-        Ok((Origin::Device { samples, resamplers, health, dropped, _streams: streams }, channels))
+        Ok((Origin::Device { samples, resamplers, right: VecDeque::new(), health, dropped, _streams: streams }, channels))
     }
 
     fn next(&mut self, now: u64) -> Option<Pair> {
         match self {
             Origin::Program(p) => p.next(now),
             Origin::Device { samples, resamplers: None, .. } => samples.pop().ok(),
-            Origin::Device { samples, resamplers: Some([l, r]), .. } => {
+            Origin::Device { samples, resamplers: Some([l, r]), right, .. } => {
                 if samples.slots() < l.needed() {
                     return None;
                 }
                 // Both run in step, so the right one needs exactly what the left one took.
-                let mut right = VecDeque::new();
+                right.clear();
                 let left = l.next(|| {
                     let [a, b] = samples.pop().unwrap_or_default();
                     right.push_back(b);
@@ -206,8 +208,9 @@ impl Origin {
                 Some([left, r.next(|| right.pop_front().unwrap_or(0.0))])
             }
             Origin::Pretend { hz, volume, swing_db, start_ns, made } => {
-                let due = now.saturating_sub(*start_ns) as f64 * 1e-9 * WIRE_RATE as f64;
-                if *made >= due as u64 {
+                let due = (now.saturating_sub(*start_ns) as f64 * 1e-9 * WIRE_RATE as f64) as u64;
+                *made = catch_up(*made, due, WIRE_RATE as u64);
+                if *made >= due {
                     return None;
                 }
                 let t = *made as f64 / WIRE_RATE as f64;
@@ -248,7 +251,9 @@ fn run(key: &Key, test: Option<&TestSettings>, s: &Shared) -> Result<()> {
         {
             let mut splitter = s.splitter.lock().unwrap();
             splitter.taps.retain(|t| !t.tx.is_abandoned());
-            while let Some([l, r]) = origin.next(now) {
+            // Never without end, because others wait for the lock, and `stop` has to be seen.
+            for _ in 0..WIRE_RATE {
+                let Some([l, r]) = origin.next(now) else { break };
                 full += splitter.push([l, r]);
                 for (max, v) in loudest.iter_mut().zip([l, r, (l + r) / 2.0]) {
                     *max = max.max(v.abs());

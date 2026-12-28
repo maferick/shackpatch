@@ -1,7 +1,7 @@
 //! Asks Windows Firewall whether other PCs can reach this program. Reading needs no special
 //! rights. Adding the rule does, so that goes through a Windows permission prompt.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail, ensure};
 use windows::Win32::NetworkManagement::WindowsFirewall::{
     INetFwPolicy2, INetFwRule, NET_FW_ACTION_ALLOW, NET_FW_PROFILE_TYPE2, NET_FW_RULE_DIR_IN,
     NetFwPolicy2,
@@ -10,6 +10,7 @@ use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
 };
 use windows::Win32::System::Ole::IEnumVARIANT;
+use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
@@ -115,31 +116,47 @@ pub fn check(port: u16) -> Result<Verdict> {
     }
 }
 
-/// The program and arguments that open the port for PCs on the same local network only.
-fn allow_command(exe: &str, port: u16, remove_blocks: bool) -> Result<(&'static str, String)> {
-    if exe.contains(['"', '%']) {
+/// What Windows PowerShell has to do to open the port for PCs on the same local network only.
+///
+/// For all three kinds of network, because Windows calls most home networks public. `lift_blocks`
+/// also switches off the rules that keep this program from being reached. Windows makes those when
+/// its own prompt is cancelled, and they outrank a rule that allows. They stay in the list, and
+/// whatever else there is about this program is left alone.
+fn allow_script(exe: &str, port: u16, lift_blocks: bool) -> Result<String> {
+    // PowerShell takes the curly quotes as quotes too.
+    if exe.contains(['"', '‘', '’', '‚', '‛', '“', '”', '„']) || exe.chars().any(char::is_control) {
         bail!("the program's folder name contains a character that cannot be used here");
     }
-    let add = format!(
-        "advfirewall firewall add rule name=\"ShackPatch\" dir=in action=allow protocol=UDP \
-         localport={port} program=\"{exe}\" remoteip=localsubnet profile=any"
+    let exe = exe.replace('\'', "''");
+    let lift = format!(
+        "$f.Rules | Where-Object {{ $_.Enabled -and $_.Direction -eq 1 -and $_.Action -eq 0 -and $_.ApplicationName -eq $p \
+         -and (17,256) -contains $_.Protocol -and (!$_.LocalPorts -or ($_.LocalPorts -split ',') -contains '*' \
+         -or ($_.LocalPorts -split ',') -contains '{port}') }} | ForEach-Object {{ $_.Enabled = $false }}; "
     );
-    Ok(if remove_blocks {
-        // Windows made these when its own prompt was cancelled, and a block outranks an allow.
-        let delete = format!("advfirewall firewall delete rule name=all dir=in program=\"{exe}\"");
-        ("cmd.exe", format!("/d /s /c \"netsh {delete} & netsh {add}\""))
-    } else {
-        ("netsh.exe", add)
-    })
+    Ok(format!(
+        "$p = '{exe}'; $f = New-Object -ComObject HNetCfg.FwPolicy2; {}\
+         $r = New-Object -ComObject HNetCfg.FWRule; $r.Name = 'ShackPatch'; $r.ApplicationName = $p; \
+         $r.Protocol = 17; $r.LocalPorts = '{port}'; $r.RemoteAddresses = 'LocalSubnet'; $r.Direction = 1; \
+         $r.Action = 1; $r.Profiles = 2147483647; $r.Enabled = $true; $f.Rules.Add($r)",
+        if lift_blocks { &lift } else { "" }
+    ))
+}
+
+/// Not from the environment, which any program of this user can change, while this runs with all
+/// rights.
+fn system_folder() -> Result<String> {
+    let mut path = [0; 300];
+    let n = unsafe { GetSystemDirectoryW(Some(&mut path)) } as usize;
+    ensure!((1..path.len()).contains(&n), "Windows does not say where it is");
+    Ok(String::from_utf16(&path[..n])?)
 }
 
 /// Opens the Windows permission prompt; the rule is added only if the user agrees there.
 pub fn ask_to_allow(port: u16, verdict: Verdict) -> Result<()> {
     let exe = std::env::current_exe()?.display().to_string();
-    let (program, args) = allow_command(&exe, port, verdict == Verdict::Blocked)?;
-    let system = std::env::var("SystemRoot").context("SystemRoot is not set")?;
-    let program = HSTRING::from(format!(r"{system}\System32\{program}"));
-    let args = HSTRING::from(args);
+    let script = allow_script(&exe, port, verdict == Verdict::Blocked)?;
+    let program = HSTRING::from(format!(r"{}\WindowsPowerShell\v1.0\powershell.exe", system_folder()?));
+    let args = HSTRING::from(format!("-NoProfile -NonInteractive -Command \"{script}\""));
     let result = unsafe { ShellExecuteW(None, w!("runas"), &program, &args, None, SW_HIDE) };
     if result.0 as usize <= 32 {
         bail!("Windows did not get permission, so nothing was changed.");
@@ -173,13 +190,47 @@ mod tests {
     }
 
     #[test]
-    fn command_opens_one_port_for_the_local_network() {
-        let (program, args) = allow_command(EXE, 47000, false).unwrap();
-        assert_eq!(program, "netsh.exe");
-        assert!(args.contains("localport=47000 program=\"C:\\Ham\\shackpatch.exe\" remoteip=localsubnet"));
-        let (program, args) = allow_command(EXE, 47000, true).unwrap();
-        assert_eq!(program, "cmd.exe");
-        assert!(args.contains("delete rule name=all dir=in program=\"C:\\Ham\\shackpatch.exe\" & netsh"));
-        assert!(allow_command("C:\\%PATH%\\x.exe", 1, false).is_err());
+    fn the_script_opens_one_port_for_the_local_network() {
+        let plain = allow_script(EXE, 47000, false).unwrap();
+        assert!(plain.contains(r"$p = 'C:\Ham\shackpatch.exe'; ") && !plain.contains("Where-Object"));
+        assert!(plain.contains("LocalPorts = '47000'") && plain.contains("RemoteAddresses = 'LocalSubnet'"));
+        let lift = allow_script(r"C:\Pete's radio\x.exe", 47000, true).unwrap();
+        assert!(lift.contains(r"$p = 'C:\Pete''s radio\x.exe'") && lift.contains("$_.Action -eq 0"));
+        assert!(!lift.contains('"') && !lift.contains("Remove"));
+        assert!(allow_script("C:\\Pete’s radio\\x.exe", 1, false).is_err());
+        assert!(system_folder().unwrap().to_lowercase().ends_with(r"\system32"));
+    }
+
+    /// Runs the part that picks the rules on pretend ones, in the real Windows PowerShell. Nothing is
+    /// read from the firewall or changed there.
+    #[test]
+    fn only_rules_that_block_this_program_are_switched_off() {
+        let script = allow_script(EXE, 47000, true).unwrap();
+        let picks = &script[script.find("$f.Rules |").unwrap()..script.find("$r = New-Object").unwrap()];
+        let rule = |name: &str, action, program: &str, protocol, ports: &str, direction| {
+            format!("[pscustomobject]@{{ Name='{name}'; Enabled=$true; Direction={direction}; Action={action}; ApplicationName='{program}'; Protocol={protocol}; LocalPorts='{ports}' }}")
+        };
+        let rules = [
+            rule("made by Windows", 0, r"c:\ham\SHACKPATCH.EXE", 17, "*", 1),
+            rule("any protocol", 0, EXE, 256, "", 1),
+            rule("our port", 0, EXE, 17, "5000,47000", 1),
+            rule("tcp", 0, EXE, 6, "*", 1),
+            rule("allows", 1, EXE, 17, "*", 1),
+            rule("outbound", 0, EXE, 17, "*", 2),
+            rule("other port", 0, EXE, 17, "5000", 1),
+            rule("other program", 0, r"C:\other.exe", 17, "*", 1),
+        ];
+        let test = format!(
+            "$p = '{EXE}'; $f = [pscustomobject]@{{ Rules = @({}) }}; {picks}($f.Rules | Where-Object {{ !$_.Enabled }} | ForEach-Object Name) -join ';'",
+            rules.join(", ")
+        );
+        use std::os::windows::process::CommandExt;
+        let out = std::process::Command::new(format!(r"{}\WindowsPowerShell\v1.0\powershell.exe", system_folder().unwrap()))
+            .raw_arg(format!("-NoProfile -NonInteractive -Command \"{test}\""))
+            .creation_flags(0x0800_0000) // no window
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "made by Windows;any protocol;our port", "{err}");
     }
 }

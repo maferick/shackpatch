@@ -1,3 +1,7 @@
 /target
 /dist
 *.wav
+# What the program writes next to itself: these hold the station key, names and addresses.
+shackpatch*.json
+*.part
+*.log

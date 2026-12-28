@@ -100,7 +100,7 @@ did.
 - **Going back from 0.4 to 0.3** keeps all your cords and boards. Only which boards were the station's is
   forgotten.
 
-ShackPatch can only replace itself in a folder where you may write, such as Documents. If it says that
+ShackPatch can only replace itself in a folder where you may write, such as `Documents\ShackPatch`. If it says that
 it cannot, download the new `shackpatch.exe` yourself and put it over the old one.
 
 ## If something does not work
@@ -132,6 +132,18 @@ it cannot, download the new `shackpatch.exe` yourself and put it over the old on
 - **Sound drops out** on Wi-Fi: check that the PC that sends it has **Send everything twice** on. Then raise
   the buffer, or use a network cable. If it happens when the PC is
   very busy, close other programs.
+- **"... is safe again: ... has gone"**: that PC was silent for ten seconds, or was closed, and had a cord to
+  the transmitter. Arm it again when you are ready. After sleep of this PC the transmitter is safe too.
+- **"... just became safe by itself"**: that happened right before your click on **Transmit**. Look why, and
+  click again.
+- **"Your settings cannot be read"**: another program, such as a virus scanner or a backup, had the file open.
+  ShackPatch left the file alone and saves nothing now. Quit it and start it again, and your settings are back.
+- **"The settings file was damaged"**: ShackPatch started afresh and kept the old file next to it, with
+  *damaged* in its name.
+- **"Something went wrong in ShackPatch, so it started itself again"**: that is a mistake in the program. The
+  transmitter is safe and your cords are back. Please
+  [report it](https://github.com/maferick/shackpatch/issues) with the few words at the end of the line. If it
+  happens three times in a row, ShackPatch stops and says so.
 - **The window does not open**: start it with `shackpatch --opengl`.
 
 ---

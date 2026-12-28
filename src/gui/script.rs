@@ -19,6 +19,8 @@
 //! x                        as with the X of the window: usually it goes to the clock
 //! tray open                click on the icon by the clock. Or: tray safe, tray quit, tray log off
 //! close                    ends the program
+//! sleep 8                  as if this PC slept for so many hours and wakes up now
+//! fault fail patching      lets a part of the program fail; or "hang", and "network"
 //! ```
 //!
 //! `tray` sends this program the messages that Windows sends, without going through the taskbar.
@@ -35,7 +37,7 @@
 //!
 //! At the end of the settings: `tribute` is the dedication, `tribute page` its link.
 //!
-//! After an update, the program goes on with `<script>.after.txt`.
+//! After an update, or after it went wrong, the program goes on with `<script>.after.txt`.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -62,6 +64,8 @@ enum Step {
     Minimize(bool),
     X,
     Tray(String),
+    Sleep(f64),
+    Fault(String),
     Close,
 }
 
@@ -151,6 +155,8 @@ impl Script {
                     s.steps.push_back(Step::Tray(rest.into()));
                     s.steps.push_back(Step::Wait(Duration::from_millis(500)));
                 }
+                "sleep" => s.steps.push_back(Step::Sleep(rest.parse()?)),
+                "fault" => s.steps.push_back(Step::Fault(rest.into())),
                 "close" => s.steps.push_back(Step::Close),
                 _ => bail!("unknown script step: {line}"),
             }
@@ -257,6 +263,8 @@ impl Script {
             Some(Step::Minimize(down)) => ctx.send_viewport_cmd(ViewportCommand::Minimized(down)),
             Some(Step::X) => ctx.send_viewport_cmd(ViewportCommand::Close),
             Some(Step::Tray(what)) => self.tray = Some(what),
+            Some(Step::Sleep(hours)) => crate::app::pretend_sleep(hours),
+            Some(Step::Fault(what)) => crate::app::fault::ask(&what),
             Some(Step::Close) => self.ends = true,
         }
         self.waiting_since = None;

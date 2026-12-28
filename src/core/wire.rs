@@ -92,6 +92,14 @@ pub fn tidy(s: &mut String) {
     *s = s.chars().filter(|c| !c.is_control()).take(MAX_TEXT).collect();
 }
 
+/// Whether this can be the id of a PC. Everything that keeps ids for a while asks this first, because
+/// a member can put anything there.
+pub fn good_id(id: &str) -> bool {
+    let mut fit = id.to_string();
+    tidy(&mut fit);
+    !id.is_empty() && fit == id
+}
+
 impl Beacon {
     pub fn encode(&self) -> Vec<u8> {
         message(Kind::Beacon, &[&serde_json::to_vec(self).expect("writing to memory")])

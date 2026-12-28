@@ -1,7 +1,10 @@
 //! Everything the app remembers, kept in `shackpatch.json` next to the program.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -303,6 +306,13 @@ pub struct SavedBoard {
     /// The id it has in the station, if it is not for this PC only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub station: Option<String>,
+    /// It came from the station and was never in use here. The first time, it takes the cords that are
+    /// in at that moment, so that nothing starts or stops.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unused: bool,
+    /// The name of the station that it was of, before that got a new key or this PC left it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub was_of: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -417,6 +427,9 @@ pub struct Config {
     /// Ids of the PCs whose part of the strip is folded.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub folded: BTreeSet<String>,
+    /// The settings file is there, but could not be read. Then it is not written either.
+    #[serde(skip)]
+    pub hands_off: bool,
     /// The station this PC is a member of.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub station: Option<SavedStation>,
@@ -466,6 +479,7 @@ fn is_any_address(a: &std::net::IpAddr) -> bool {
 impl Default for Config {
     fn default() -> Self {
         Config {
+            hands_off: false,
             name: None,
             id: format!("{:016x}", random()),
             peer: None,
@@ -638,24 +652,41 @@ impl Config {
         self.devices.entry(s.key()).or_default().color = Some(color);
     }
 
+    /// Changes what is kept about one device. Without anything special it is forgotten.
+    pub fn set_device(&mut self, key: &str, f: impl FnOnce(&mut DeviceSettings)) {
+        f(self.devices.entry(key.into()).or_default());
+        self.devices.retain(|_, d| *d != DeviceSettings::default());
+    }
+
     /// Reads the file. A missing file gives defaults; a damaged one is set aside, not overwritten,
-    /// and described in the second value. `listen_on` is the address given on the command line.
+    /// and described in the second value. One that cannot be read or set aside is left alone, also
+    /// later. `listen_on` is the address given on the command line.
     pub fn load(path: &Path, listen_on: Option<std::net::IpAddr>, test: bool) -> (Config, Option<String>) {
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Config::default(), None),
-            Err(e) => return (Config::default(), Some(format!("Cannot read the settings: {e}"))),
+        let without = |why: String| {
+            let note = format!(
+                "{why} The file is left as it is. ShackPatch started without your settings, and does not save anything now. \
+                 Quit ShackPatch and start it again."
+            );
+            (Config { hands_off: true, ..Config::default() }, Some(note))
         };
-        match serde_json::from_str::<Config>(text.trim_start_matches('\u{feff}')) {
-            Ok(mut c) => {
+        let bytes = match patiently(|| std::fs::read(path)) {
+            Ok(b) => b,
+            Err(e) if e.kind() == ErrorKind::NotFound => return (Config::default(), None),
+            Err(e) => return without(format!("Your settings cannot be read: {}.", in_words(&e))),
+        };
+        let text = String::from_utf8(bytes).ok();
+        let read = text.and_then(|t| Some((serde_json::from_str::<Config>(t.trim_start_matches('\u{feff}')).ok()?, t)));
+        match read {
+            Some((mut c, text)) => {
                 // Stand-in devices never show up in normal use, whatever the file says.
                 c.test.take_if(|_| !test);
                 c.buffer_ms = c.buffer_ms.clamp(10, 500);
                 c.port = c.port.max(1024);
-                // An older program cannot use all of the newer form, so keep it a copy to go back to.
+                // An older program cannot use all of the newer form, so keep it a copy to go back to. If
+                // that fails, saving the newer form most likely fails too, and that is told.
                 if !text.contains("\"boards\"") {
                     let _ = std::fs::write(path.with_extension("before-boards.json"), &text);
-                    c.boards = vec![SavedBoard { name: FIRST_BOARD.into(), patches: std::mem::take(&mut c.patches), station: None }];
+                    c.boards = vec![SavedBoard { name: FIRST_BOARD.into(), patches: std::mem::take(&mut c.patches), ..SavedBoard::default() }];
                 } else if text.contains("\"peer\":") {
                     let _ = std::fs::write(path.with_extension("before-0.3.json"), &text);
                 } else if !text.contains("\"send_twice\"") {
@@ -672,9 +703,12 @@ impl Config {
                 c.tidy_boards();
                 (c, None)
             }
-            Err(_) => {
-                let aside = path.with_extension("damaged.json");
-                let _ = std::fs::rename(path, &aside);
+            None => {
+                let names = (1..).map(|n| if n == 1 { "damaged.json".into() } else { format!("damaged-{n}.json") });
+                let aside = names.map(|n| path.with_extension(n)).find(|p| !p.exists()).expect("there are more numbers than files");
+                if let Err(e) = patiently(|| std::fs::rename(path, &aside)) {
+                    return without(format!("Your settings file is damaged, and cannot be set aside: {}.", in_words(&e)));
+                }
                 let note = format!(
                     "The settings file was damaged, so ShackPatch started fresh. The old file is kept as {}.",
                     aside.file_name().unwrap_or_default().to_string_lossy()
@@ -712,6 +746,7 @@ impl Config {
         }
         self.board = self.board.min(self.boards.len() - 1);
         self.shared.clean();
+        self.shared.no_later_than(super::station_boards::now_ms());
         if self.station.is_none() {
             self.part_from_boards();
         }
@@ -736,10 +771,39 @@ impl Config {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
+        if self.hands_off {
+            return Ok(());
+        }
         let part = path.with_extension("part");
-        std::fs::write(&part, serde_json::to_string_pretty(self)?)
-            .and_then(|_| std::fs::rename(&part, path))
-            .with_context(|| format!("cannot write {}", path.display()))
+        let text = serde_json::to_string_pretty(self)?;
+        let write = || {
+            let mut f = File::create(&part)?;
+            f.write_all(text.as_bytes())?;
+            // On the disk before it takes the place of the old one, also if the power goes.
+            f.sync_all()?;
+            drop(f);
+            std::fs::rename(&part, path)
+        };
+        write().with_context(|| format!("cannot write {}", path.display()))
+    }
+}
+
+fn in_words(e: &std::io::Error) -> String {
+    match e.raw_os_error() {
+        Some(32 | 33) => "another program has the file open".into(),
+        _ => e.to_string(),
+    }
+}
+
+/// A virus scanner or a backup may have a file open for a moment, above all right after Windows
+/// started.
+fn patiently<T>(f: impl Fn() -> std::io::Result<T>) -> std::io::Result<T> {
+    let end = Instant::now() + if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(5) };
+    loop {
+        match f() {
+            Err(e) if e.kind() != ErrorKind::NotFound && Instant::now() < end => std::thread::sleep(Duration::from_millis(100)),
+            r => return r,
+        }
     }
 }
 
@@ -815,6 +879,65 @@ mod tests {
         assert_eq!(Config::load(&path, None, true).0, c);
         assert_eq!(std::fs::read_to_string(dir.join("s.before-boards.json")).unwrap(), old);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_settings_file_that_cannot_be_read_is_never_written_over() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("shackpatch-test-{:x}", random()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.json");
+        std::fs::write(&path, r#"{"port":47010}"#).unwrap();
+        let hold = |share| std::fs::OpenOptions::new().read(true).share_mode(share).open(&path).unwrap();
+        // Somebody has it open and lets nobody else in, for longer than we wait.
+        let held = hold(0);
+        let (c, note) = Config::load(&path, None, false);
+        assert!(c.hands_off && note.is_some_and(|n| n.contains("does not save anything") && n.contains("another program has")));
+        drop(held);
+        c.save(&path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), br#"{"port":47010}"#);
+        // For a moment only: nobody notices.
+        let held = hold(0);
+        let other = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            drop(held);
+        });
+        let (c, note) = Config::load(&path, None, false);
+        assert_eq!((c.port, c.hands_off, note), (47010, false, None));
+        other.join().unwrap();
+
+        // Damaged, as text or as bytes: each is kept under a name of its own.
+        for (bytes, kept) in [(&b"{\"port\":"[..], "s.damaged.json"), (b"\xff\xfe{}", "s.damaged-2.json")] {
+            std::fs::write(&path, bytes).unwrap();
+            let (c, note) = Config::load(&path, None, false);
+            assert!(!c.hands_off && note.unwrap().contains(kept));
+            assert!(!path.exists() && std::fs::read(dir.join(kept)).unwrap() == bytes);
+        }
+        // Damaged, and it cannot be renamed: it stays, also when the program saves.
+        std::fs::write(&path, "junk").unwrap();
+        let held = hold(1);
+        let (c, note) = Config::load(&path, None, false);
+        assert!(c.hands_off && note.unwrap().contains("cannot be set aside"));
+        drop(held);
+        c.save(&path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"junk");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// What 0.6.1 adds is left out unless it is needed, and 0.6.0 skips what it does not know.
+    #[test]
+    fn settings_of_0_6_1_have_nothing_that_0_6_0_stumbles_over() {
+        #[derive(Deserialize)]
+        struct Board060 {
+            name: String,
+            patches: Vec<Patch>,
+            station: Option<String>,
+        }
+        let plain = serde_json::to_string(&Config::default()).unwrap();
+        assert!(!["unused", "was_of", "hands_off"].iter().any(|n| plain.contains(n)));
+        let b = SavedBoard { name: "FT8".into(), station: Some("7".into()), unused: true, was_of: Some("PI4XYZ".into()), ..SavedBoard::default() };
+        let old: Board060 = serde_json::from_str(&serde_json::to_string(&b).unwrap()).unwrap();
+        assert_eq!((old.name.as_str(), old.patches.len(), old.station.as_deref()), ("FT8", 0, Some("7")));
     }
 
     /// A settings file as version 0.2.0 writes it.

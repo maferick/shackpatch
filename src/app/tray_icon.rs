@@ -12,10 +12,6 @@ pub enum Mark {
     Armed,
 }
 
-impl Mark {
-    pub const ALL: [Mark; 4] = [Mark::Alone, Mark::Linked, Mark::Look, Mark::Armed];
-}
-
 type Color = [u8; 3];
 const BRASS: Color = [0xC9, 0x9A, 0x3E];
 const DARK: Color = [0x16, 0x1C, 0x1F];
@@ -31,7 +27,7 @@ fn at(mark: Mark, x: f32, y: f32) -> Option<Color> {
     let inside = |top: f32, bottom: f32| y < bottom && (y - top) > (x - 8.0).abs() * 1.75;
     match mark {
         Mark::Alone => (4.4..7.6).contains(&r).then(|| if (5.4..6.8).contains(&r) { WHITE } else { DARK }),
-        Mark::Linked => (r < 8.0).then(|| match r {
+        Mark::Linked => (r < 8.0).then_some(match r {
             r if r < 3.6 => BLUE,
             r if r < 4.6 => DARK,
             r if r < 7.2 => BRASS,
@@ -85,10 +81,12 @@ pub fn png(dots: &[u8], width: usize) -> Result<Vec<u8>, png::EncodingError> {
 mod tests {
     use super::*;
 
+    const ALL: [Mark; 4] = [Mark::Alone, Mark::Linked, Mark::Look, Mark::Armed];
+
     /// Which of the 16 by 16 dots are filled at all, and how light the filled ones are.
     #[test]
     fn they_differ_without_colours() {
-        let pictures = Mark::ALL.map(|m| draw(m, 16));
+        let pictures = ALL.map(|m| draw(m, 16));
         for (i, a) in pictures.iter().enumerate() {
             for b in &pictures[..i] {
                 let other = a.chunks(4).zip(b.chunks(4)).filter(|(a, b)| a[3].abs_diff(b[3]) > 128).count();
@@ -102,7 +100,7 @@ mod tests {
     #[ignore]
     fn save_pictures() {
         let folder = std::path::PathBuf::from(std::env::var("SHACKPATCH_PICTURES").unwrap());
-        for m in Mark::ALL {
+        for m in ALL {
             for size in [16, 20, 24, 32, 64] {
                 let name = format!("{m:?}-{size}.png").to_lowercase();
                 std::fs::write(folder.join(name), png(&draw(m, size), size).unwrap()).unwrap();

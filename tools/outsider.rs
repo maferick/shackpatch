@@ -5,13 +5,17 @@
 //! ```text
 //! outsider relay <port> <a> <tape> <seconds> [spoil]   stand between two PCs: whoever sends to
 //!                          <port> reaches <a> and the other way round. Records everything. With
-//!                          "spoil", every 5th datagram gets a changed bit and each goes out twice
+//!                          "spoil", every 5th datagram gets a changed bit and each goes out twice.
+//!                          With "late", sound for <a> is held back for 6 seconds
 //! outsider replay <tape> <a> <b>    play a recording again, to both
 //! outsider forge <tape> <a>         invented messages of every kind, with ids and session numbers
 //!                                   taken from the recording
 //! outsider guess <a> <code>...      try these codes one after the other
 //! outsider flood <a> <code> <seconds> <per second>    join with the right code, and then send that
 //!                                   many messages and packets, as a member gone wild would
+//! outsider wild <a> <code>          join with the right code, and then break every rule: hundreds of
+//!                                   invented names, one far too long, and boards from the far future
+//!                                   (one is called "Quiet", to go with a board that <a> keeps to itself)
 //! ```
 //!
 //! Only addresses on this PC are accepted.
@@ -75,12 +79,16 @@ fn count(tape: &Tape) -> String {
     )
 }
 
-fn relay(port: u16, a: SocketAddr, path: &str, seconds: u64, spoil: bool) {
+/// Larger than any message here, and smaller than 10 ms of sound.
+const SOUND_SIZE: usize = 900;
+
+fn relay(port: u16, a: SocketAddr, path: &str, seconds: u64, spoil: bool, late: bool) {
     let (front, back) = (socket(port), socket(port + 1));
     front.set_nonblocking(true).unwrap();
     back.set_nonblocking(true).unwrap();
     let mut file = BufWriter::new(File::create(path).expect("a place for the tape"));
     let (mut b, mut n) = (None, 0u64);
+    let mut held = std::collections::VecDeque::new();
     let start = Instant::now();
     let mut pass = |to_a: bool, d: Vec<u8>, out: &UdpSocket, to: SocketAddr| {
         n += 1;
@@ -106,7 +114,14 @@ fn relay(port: u16, a: SocketAddr, path: &str, seconds: u64, spoil: bool) {
         // Other PCs look for each other on this port too. b is the one that came first.
         if let Some((d, from)) = from_b.filter(|(_, from)| *from != a && b.is_none_or(|b| b == *from)) {
             b = Some(from);
-            pass(true, d, &back, a);
+            if late && d.len() > SOUND_SIZE {
+                held.push_back((Instant::now(), d));
+            } else {
+                pass(true, d, &back, a);
+            }
+        }
+        while held.front().is_some_and(|(at, _)| at.elapsed() > Duration::from_secs(6)) {
+            pass(true, held.pop_front().unwrap().1, &back, a);
         }
         if let (Some((d, _)), Some(b)) = (from_a, b) {
             pass(false, d, &front, b);
@@ -268,6 +283,56 @@ fn guess(a: SocketAddr, codes: &[String]) {
     }
 }
 
+/// A session with the copy at this address, under any name.
+fn enter(s: &UdpSocket, a: SocketAddr, victim: &str, key: &StationKey, name: &str) -> Option<Link> {
+    let mut link = Link::new(name.into(), "GONE WILD".into());
+    let key = StationKey::from_bytes(key.bytes()).unwrap();
+    link.enter(key, vec![SavedMember { id: victim.into(), name: String::new(), address: Some(a) }]);
+    for (to, d) in link.tick(0) {
+        s.send_to(&d, to).unwrap();
+    }
+    for _ in 0..40 {
+        if let Some((d, from)) = receive(s)
+            && let Datagram::Message(Kind::Answer, body) = wire::read(&d)
+        {
+            link.on_greeting(Kind::Answer, body, from, 0);
+        }
+        if !link.sessions().is_empty() {
+            return Some(link);
+        }
+    }
+    None
+}
+
+fn wild(a: SocketAddr, code: &str) {
+    let s = socket(0);
+    let id = id_of(&s, a);
+    let key = join(&s, a, &id, code).map_err(|e| format!("{e:?}")).expect("the right code").key;
+    println!("60000 characters as a name: {}", if enter(&s, a, &id, &key, &"x".repeat(60_000)).is_some() { "TAKEN" } else { "no answer" });
+    let hello = |boards: Shared| Message::Hello { name: "GONE WILD".into(), hears: true, shows: true, lines: vec![], resting: vec![], version: "0.6.0".into(), boards };
+    // As the member that it is: a time that nobody can top, and a board that others may have too.
+    let link = enter(&s, a, &id, &key, "outsider").expect("a session");
+    let last = (1 << 53) - 1;
+    for (name, at) in [("FOREVER", last), ("Quiet", 1)] {
+        let mut boards = Shared::default();
+        boards.set("66", name, Standing::InUse, at);
+        boards.pick_board("66", "outsider", at);
+        for _ in 0..4 {
+            s.send_to(&seal(&link.sessions()[0], &hello(boards.clone())).unwrap(), a).unwrap();
+            std::thread::sleep(Duration::from_millis(800));
+        }
+        println!("published {name}");
+    }
+    let mut taken = 0;
+    for i in 0..500 {
+        if let Some(link) = enter(&s, a, &id, &key, &format!("wild{i}")) {
+            taken += 1;
+            (0..20).for_each(|_| drop(s.send_to(&seal(&link.sessions()[0], &hello(Shared::default())).unwrap(), a)));
+        }
+    }
+    println!("sessions under 500 invented names: {taken}");
+}
+
 fn flood(a: SocketAddr, code: &str, seconds: u64, per_second: u64) {
     let s = socket(0);
     let id = id_of(&s, a);
@@ -311,11 +376,12 @@ fn main() {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     match words[..] {
         ["relay", port, a, tape, seconds, ref more @ ..] => {
-            relay(port.parse().unwrap(), here(a), tape, seconds.parse().unwrap(), more == ["spoil"]);
+            relay(port.parse().unwrap(), here(a), tape, seconds.parse().unwrap(), more == ["spoil"], more == ["late"]);
         }
         ["replay", tape, a, b] => replay(load(tape), here(a), here(b)),
         ["forge", tape, a] => forge(load(tape), here(a)),
         ["guess", a, ..] => guess(here(a), &args[2..]),
+        ["wild", a, code] => wild(here(a), code),
         ["flood", a, code, seconds, rate] => flood(here(a), code, seconds.parse().unwrap(), rate.parse().unwrap()),
         _ => eprintln!("see the top of tools/outsider.rs for how to use this"),
     }

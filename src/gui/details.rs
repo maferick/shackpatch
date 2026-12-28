@@ -288,10 +288,10 @@ impl Window {
                     let mut on = shared;
                     let r = ticks(ui, |ui| ui.checkbox(&mut on, format!("Use {} for the whole station", current.name)));
                     self.mark("share board", r.rect);
-                    if r.changed() {
-                        if let Err(e) = self.board.share_board(on) {
-                            self.say(&e);
-                        }
+                    if r.changed()
+                        && let Err(e) = self.board.share_board(on)
+                    {
+                        self.say(&e);
                     }
                     small(ui, "Then every PC has a board with this name and its own cords on it. Pick it on one PC, and all switch.");
                 }

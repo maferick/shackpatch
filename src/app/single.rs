@@ -70,6 +70,18 @@ pub fn claim(key: &str, show: bool) -> Result<Option<Claim>> {
     }
 }
 
+/// For a program that takes the place of one that is ending. That one shows no window any more.
+pub fn claim_next(key: &str) -> Result<Option<Claim>> {
+    let start = Instant::now();
+    while start.elapsed() < PATIENCE {
+        if let Some(c) = try_claim(key) {
+            return Ok(Some(c));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    claim(key, true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

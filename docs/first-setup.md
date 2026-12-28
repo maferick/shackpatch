@@ -34,13 +34,13 @@ Then look in Windows' sound settings whether your own speakers are still the def
 ## 2. Put ShackPatch on both PCs
 
 1. Download `shackpatch.exe` from the [Releases page](https://github.com/maferick/shackpatch/releases) and put it in
-   a folder of its own on each PC, such as `Documents\shackpatch`. Double-click it.
+   a folder of its own on each PC, such as `Documents\ShackPatch`. Double-click it.
 2. **Windows may stop it** with "Windows protected your PC". That is because ShackPatch has no paid signature, so
    Windows does not know who made it. If you downloaded it from the page above, click **More info** and then
    **Run anyway**.
 3. **Windows may ask about the network.** Allow it on **private** networks. Without that, the PCs cannot
    reach each other. If you missed the question, a line in the window says that Windows Firewall is keeping other
-   PCs out: click **Allow ShackPatch on this network** there.
+   PCs out: click **Let other PCs in** there.
 
 You now have this on both PCs:
 

@@ -58,7 +58,7 @@ instead.
                 secret (the station key in the settings), net, devices, input, config,
                 update (looks for a newer version and installs it), http, firewall, autostart,
                 tray (the icon by the clock) and tray_icon (what it looks like), single (one running
-                copy per settings file), and the send and recv commands
+                copy per settings file), fault (what happens when a part fails), and the send and recv commands
     src/gui/    the window: panel (the board), rows (what is on it and what it says), details
                 (the small panels), cables (what it says about them), station (pairing),
                 about (also newer versions), settings, away (what the X does), theme,
@@ -92,6 +92,9 @@ program, checks that, puts it in `dist` and prints the SHA-256:
 
 (Cargo's own setting for this, `trim-paths`, is not in the stable version yet.)
 
+Never build a release with nightly Rust: a known mistake in the encryption library (RUSTSEC-2026-0620) only
+shows up there.
+
 If linking fails with `LNK1104: cannot open file`, the folder path is too long for the Microsoft
 linker (260 characters). Move the project or set `CARGO_TARGET_DIR` to a short path.
 
@@ -101,13 +104,13 @@ linker (260 characters). Move the project or set `CARGO_TARGET_DIR` to a short p
 2. If a crate was added or updated, run `python tools/notices.py`. It writes
    `THIRD-PARTY-NOTICES.md` again, and stops at a licence that is not on its list. A test fails if you
    forget.
-3. Commit, and push a tag with the same version: `git tag v0.6.0`, `git push origin v0.6.0`.
+3. Commit, and push a tag with the same version: `git tag v0.6.1`, `git push origin v0.6.1`.
 4. The workflow `release.yml` tests, builds, and makes a **draft** release. Download its
    `shackpatch.exe` and try it. Write what is new.
 5. Publish the draft, **not** as a pre-release, and leave **Set as the latest release** on. From then
    on running copies find it. They ignore drafts and pre-releases.
 
-A tag must look like `v0.6.0` and the program must be called `shackpatch.exe`, or updating does not
+A tag must look like `v0.6.1` and the program must be called `shackpatch.exe`, or updating does not
 work. If you ever change the network format, raise the version in `wire.rs`, and keep the beacon as it
 is, so that both sides can say who is older.
 

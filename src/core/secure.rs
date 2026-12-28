@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use snow::{Builder, HandshakeState, StatelessTransportState};
 use zeroize::Zeroizing;
 
+use crate::control::CONTROL;
 use crate::wire::{self, HEAD, Kind};
 
 const PATTERN: &str = "Noise_NNpsk0_25519_ChaChaPoly_SHA256";
@@ -37,6 +38,13 @@ const ATTEMPT_LASTS_NS: u64 = 10_000_000_000;
 const MAX_WAITING: usize = 4;
 const MAX_CONFIRMED: usize = 2;
 const MAX_REMEMBERED: usize = 65_536;
+/// How many PCs that are not on the list of members may have sessions. A new one needs a moment to get
+/// on it.
+const MAX_UNKNOWN: usize = 4;
+/// A session through which no message has come for so long is over. Members send two a second.
+pub const SESSION_LASTS_NS: u64 = 10_000_000_000;
+/// Sound that was made before a message that came this long ago was held back on purpose.
+const HELD_BACK_NS: u64 = 2_000_000_000;
 
 pub fn random_bytes<const N: usize>() -> [u8; N] {
     let mut b = [0; N];
@@ -67,11 +75,12 @@ pub(crate) fn noise<'a>(psk: &'a [u8; 32], prologue: &'a [u8]) -> Builder<'a> {
     b.psk(0, psk).and_then(|b| b.prologue(prologue)).expect("each is set once")
 }
 
-pub(crate) fn write(state: &mut HandshakeState, payload: &[u8]) -> Vec<u8> {
+/// None if it does not fit in a datagram.
+pub(crate) fn write(state: &mut HandshakeState, payload: &[u8]) -> Option<Vec<u8>> {
     let mut out = vec![0; payload.len() + 48];
-    let n = state.write_message(payload, &mut out).expect("our turn, and the message is short");
+    let n = state.write_message(payload, &mut out).ok()?;
     out.truncate(n);
-    out
+    Some(out)
 }
 
 /// None, with the state unchanged, if this was not made with the right key.
@@ -90,11 +99,15 @@ struct Window {
     next: u64,
     /// One bit per counter, used as a ring of words.
     bits: [u64; WORDS],
+    /// Sound with a lower counter is too old to play.
+    floor: u64,
+    /// The counter of a message, and when it came. Some time later it becomes the floor.
+    mark: (u64, u64),
 }
 
 impl Default for Window {
     fn default() -> Self {
-        Window { next: 0, bits: [0; WORDS] }
+        Window { next: 0, bits: [0; WORDS], floor: 0, mark: (0, 0) }
     }
 }
 
@@ -123,6 +136,15 @@ impl Window {
         }
         let (word, bit) = Self::place(counter);
         self.bits[word] |= bit;
+    }
+
+    /// A message came, which nobody can have made earlier than the sound with lower counters. On a
+    /// normal network the sound is there long before the time is up.
+    fn message(&mut self, counter: u64, now: u64) {
+        if now.saturating_sub(self.mark.1) >= HELD_BACK_NS {
+            self.floor = self.floor.max(self.mark.0);
+            self.mark = (counter, now);
+        }
     }
 }
 
@@ -158,7 +180,7 @@ impl Session {
 
     /// Opens a datagram that `find` matched to this session. None if it was tampered with, made by
     /// somebody else, or seen before.
-    fn open(&self, datagram: &[u8], out: &mut [u8]) -> Option<usize> {
+    fn open(&self, datagram: &[u8], out: &mut [u8], now: u64) -> Option<usize> {
         let (head, body) = datagram.split_at_checked(SEALED_HEAD)?;
         let counter = u64::from_le_bytes(head[HEAD + 4..].try_into().ok()?);
         let mut window = self.window.lock().unwrap();
@@ -167,15 +189,20 @@ impl Session {
         }
         let n = self.state.read_message_with_additional_data(counter, head, body, out).ok()?;
         window.accept(counter);
+        if out[..n].first() == Some(&CONTROL) {
+            window.message(counter, now);
+        } else if counter < window.floor {
+            return None;
+        }
         Some(n)
     }
 }
 
 /// Opens a sealed datagram with whichever session it belongs to.
-pub fn open<'a>(sessions: &'a [Arc<Session>], datagram: &[u8], out: &mut [u8]) -> Option<(&'a Arc<Session>, usize)> {
+pub fn open<'a>(sessions: &'a [Arc<Session>], datagram: &[u8], out: &mut [u8], now: u64) -> Option<(&'a Arc<Session>, usize)> {
     let number = u32::from_le_bytes(datagram.get(HEAD..HEAD + 4)?.try_into().ok()?);
     let s = sessions.iter().find(|s| s.number == number)?;
-    Some((s, s.open(datagram, out)?))
+    Some((s, s.open(datagram, out, now)?))
 }
 
 /// The protected part of the first message.
@@ -204,6 +231,8 @@ struct Held {
     session: Arc<Session>,
     /// The other side has shown that it is there now, so this was not started by a recording.
     confirmed: bool,
+    /// When it was made, or when a message last came through it.
+    heard_ns: u64,
 }
 
 /// All sessions of this PC, and the ones being set up.
@@ -236,23 +265,24 @@ impl Sessions {
     }
 
     /// The first message of a new session with this member.
-    pub fn start(&mut self, to: &str, now: u64) -> Vec<u8> {
+    pub fn start(&mut self, to: &str, now: u64) -> Option<Vec<u8>> {
         self.attempts.retain(|a| now.saturating_sub(a.at) < ATTEMPT_LASTS_NS);
         let number = self.free_number();
         let mut state = noise(self.key.bytes(), PROLOGUE).build_initiator().expect("a complete builder");
         let hello = Start { from: self.me.clone(), to: to.into(), number };
-        let m = write(&mut state, &serde_json::to_vec(&hello).expect("writing to memory"));
+        let m = write(&mut state, &serde_json::to_vec(&hello).expect("writing to memory"))?;
         self.attempts.push(Attempt { number, to: to.into(), state, at: now });
-        wire::message(Kind::Start, &[&m])
+        Some(wire::message(Kind::Start, &[&m]))
     }
 
     /// Somebody's first message. If it was made with our station key and is not a repeat, gives the
-    /// id of the member and the answer. The session counts once that member uses it.
-    pub fn on_start(&mut self, body: &[u8]) -> Option<(String, Vec<u8>)> {
+    /// id of the member and the answer. The session counts once that member uses it. `known` tells who
+    /// is on the list of members.
+    pub fn on_start(&mut self, body: &[u8], now: u64, known: impl Fn(&str) -> bool) -> Option<(String, Vec<u8>)> {
         let mut state = noise(self.key.bytes(), PROLOGUE).build_responder().ok()?;
         let hello: Start = serde_json::from_slice(&read(&mut state, body)?).ok()?;
         let one_time: [u8; 32] = body[..32].try_into().ok()?;
-        if hello.to != self.me || hello.from == self.me || self.answered.contains(&one_time) {
+        if hello.to != self.me || hello.from == self.me || !wire::good_id(&hello.from) || self.answered.contains(&one_time) {
             return None;
         }
         if self.answered.len() >= MAX_REMEMBERED {
@@ -261,14 +291,17 @@ impl Sessions {
         self.answered.insert(one_time);
         let number = self.free_number();
         let answer = Answer { from: self.me.clone(), number };
-        let m = write(&mut state, &serde_json::to_vec(&answer).expect("writing to memory"));
+        let m = write(&mut state, &serde_json::to_vec(&answer).expect("writing to memory"))?;
         let session = Session::new(hello.from.clone(), number, hello.number, state)?;
-        self.hold(session, false);
+        if !known(&hello.from) && !self.held.contains_key(&hello.from) {
+            self.make_room(known);
+        }
+        self.hold(session, false, now);
         Some((hello.from, wire::message(Kind::Answer, &[&hello.number.to_le_bytes(), &m])))
     }
 
     /// The answer to our first message. Gives the id of the member that is now linked.
-    pub fn on_answer(&mut self, body: &[u8]) -> Option<String> {
+    pub fn on_answer(&mut self, body: &[u8], now: u64) -> Option<String> {
         let (number, m) = body.split_at_checked(4)?;
         let number = u32::from_le_bytes(number.try_into().ok()?);
         let i = self.attempts.iter().position(|a| a.number == number)?;
@@ -279,13 +312,32 @@ impl Sessions {
             return None;
         }
         // Enough to be sure: nobody without the station key can answer a one-time key of ours.
-        self.hold(Session::new(a.to.clone(), number, answer.number, a.state)?, true);
+        self.hold(Session::new(a.to.clone(), number, answer.number, a.state)?, true, now);
         Some(a.to)
     }
 
-    fn hold(&mut self, session: Arc<Session>, confirmed: bool) {
+    /// One key holder can call itself by any number of names. Only the latest few that are not on the
+    /// list keep their sessions, and members never lose theirs to them.
+    fn make_room(&mut self, known: impl Fn(&str) -> bool) {
+        let heard = |held: &[Held]| held.iter().map(|h| h.heard_ns).max();
+        let mut unknown: Vec<_> = self.held.iter().filter(|(id, _)| !known(id)).map(|(id, h)| (heard(h), id.clone())).collect();
+        unknown.sort();
+        for (_, id) in unknown.iter().take((unknown.len() + 1).saturating_sub(MAX_UNKNOWN)) {
+            self.held.remove(id);
+        }
+    }
+
+    /// Ends the sessions that nobody uses any more.
+    pub fn expire(&mut self, now: u64) {
+        self.held.retain(|_, held| {
+            held.retain(|h| now.saturating_sub(h.heard_ns) < SESSION_LASTS_NS);
+            !held.is_empty()
+        });
+    }
+
+    fn hold(&mut self, session: Arc<Session>, confirmed: bool, now: u64) {
         let held = self.held.entry(session.member.clone()).or_default();
-        held.push(Held { session, confirmed });
+        held.push(Held { session, confirmed, heard_ns: now });
         // The oldest go. The one before the newest stays, because both PCs may have started one
         // at the same moment.
         for (kind, max) in [(false, MAX_WAITING), (true, MAX_CONFIRMED)] {
@@ -297,12 +349,13 @@ impl Sessions {
     }
 
     /// Something arrived through this session, so it is real. False if it was dropped meanwhile.
-    pub fn confirm(&mut self, session: &Arc<Session>) -> bool {
+    pub fn confirm(&mut self, session: &Arc<Session>, now: u64) -> bool {
         let Some(held) = self.held.get_mut(&session.member) else { return false };
         let Some(i) = held.iter().position(|h| Arc::ptr_eq(&h.session, session)) else { return false };
+        held[i].heard_ns = now;
         if !held[i].confirmed {
             let h = held.remove(i);
-            self.hold(h.session, true);
+            self.hold(h.session, true, now);
         }
         true
     }
@@ -331,16 +384,20 @@ mod tests {
         Sessions::new(key.clone(), id.into())
     }
 
+    fn nobody(_: &str) -> bool {
+        false
+    }
+
     fn body(datagram: &[u8]) -> &[u8] {
         &datagram[HEAD..]
     }
 
     /// Runs the two messages and returns them.
     fn link(a: &mut Sessions, b: &mut Sessions) -> [Vec<u8>; 2] {
-        let first = a.start(&b.me, 0);
-        let (from, second) = b.on_start(body(&first)).unwrap();
+        let first = a.start(&b.me, 0).unwrap();
+        let (from, second) = b.on_start(body(&first), 0, nobody).unwrap();
         assert_eq!(from, a.me);
-        assert_eq!(a.on_answer(body(&second)), Some(b.me.clone()));
+        assert_eq!(a.on_answer(body(&second), 0), Some(b.me.clone()));
         [first, second]
     }
 
@@ -353,8 +410,8 @@ mod tests {
 
     fn receive(at: &mut Sessions, datagram: &[u8]) -> Option<String> {
         let (all, mut out) = (at.all(), vec![0; 200]);
-        let (s, n) = super::open(&all, datagram, &mut out)?;
-        assert!(at.confirm(s));
+        let (s, n) = super::open(&all, datagram, &mut out, 0)?;
+        assert!(at.confirm(s, 0));
         Some(String::from_utf8(out[..n].to_vec()).unwrap())
     }
 
@@ -379,10 +436,10 @@ mod tests {
     #[test]
     fn another_key_gets_no_answer() {
         let (mut a, mut b) = (pc("a", &StationKey::new_random()), pc("b", &StationKey::new_random()));
-        assert!(b.on_start(body(&a.start("b", 0))).is_none());
+        assert!(b.on_start(body(&a.start("b", 0).unwrap()), 0, nobody).is_none());
         assert!(b.all().is_empty());
         for junk in [&b""[..], &[0; 31], &[0; 32], &[7; 200]] {
-            assert!(b.on_start(junk).is_none() && a.on_answer(junk).is_none());
+            assert!(b.on_start(junk, 0, nobody).is_none() && a.on_answer(junk, 0).is_none());
         }
     }
 
@@ -390,25 +447,25 @@ mod tests {
     fn a_first_message_for_somebody_else_or_from_ourselves_is_ignored() {
         let key = StationKey::new_random();
         let (mut a, mut c) = (pc("a", &key), pc("c", &key));
-        let first = a.start("b", 0);
-        assert!(c.on_start(body(&first)).is_none());
-        assert!(a.on_start(body(&first)).is_none());
+        let first = a.start("b", 0).unwrap();
+        assert!(c.on_start(body(&first), 0, nobody).is_none());
+        assert!(a.on_start(body(&first), 0, nobody).is_none());
         let mut same = pc("a", &key);
-        assert!(same.on_start(body(&a.start("a", 0))).is_none());
+        assert!(same.on_start(body(&a.start("a", 0).unwrap()), 0, nobody).is_none());
     }
 
     #[test]
     fn a_forged_answer_does_not_spoil_the_real_one() {
         let key = StationKey::new_random();
         let (mut a, mut b) = (pc("a", &key), pc("b", &key));
-        let (_, answer) = b.on_start(body(&a.start("b", 0))).unwrap();
+        let (_, answer) = b.on_start(body(&a.start("b", 0).unwrap()), 0, nobody).unwrap();
         for i in HEAD + 4..answer.len() {
             let mut bad = answer.clone();
             bad[i] ^= 1;
-            assert_eq!(a.on_answer(body(&bad)), None);
+            assert_eq!(a.on_answer(body(&bad), 0), None);
         }
-        assert_eq!(a.on_answer(body(&answer)), Some("b".into()));
-        assert_eq!(a.on_answer(body(&answer)), None);
+        assert_eq!(a.on_answer(body(&answer), 0), Some("b".into()));
+        assert_eq!(a.on_answer(body(&answer), 0), None);
     }
 
     #[test]
@@ -457,14 +514,14 @@ mod tests {
 
         // b restarts. It cannot know the first message is a recording, but nothing follows from it.
         let mut b2 = pc("b", &key);
-        let (_, new_answer) = b2.on_start(body(&first)).unwrap();
+        let (_, new_answer) = b2.on_start(body(&first), 0, nobody).unwrap();
         assert!(to_b.iter().all(|d| receive(&mut b2, d).is_none()));
         assert!(b2.current("a").is_none());
-        assert!(b2.on_start(body(&first)).is_none(), "and it is answered only once");
+        assert!(b2.on_start(body(&first), 0, nobody).is_none(), "and it is answered only once");
         // a restarts, or is still running: neither takes an answer to a question it did not ask.
         let mut a2 = pc("a", &key);
         for a in [&mut a, &mut a2] {
-            assert!(a.on_answer(body(&second)).is_none() && a.on_answer(body(&new_answer)).is_none());
+            assert!(a.on_answer(body(&second), 0).is_none() && a.on_answer(body(&new_answer), 0).is_none());
         }
         assert_eq!(receive(&mut a2, &to_a), None);
         // The real a gets in as if nothing had happened.
@@ -507,11 +564,11 @@ mod tests {
     fn both_starting_at_once_still_works() {
         let key = StationKey::new_random();
         let (mut a, mut b) = (pc("a", &key), pc("b", &key));
-        let (fa, fb) = (a.start("b", 0), b.start("a", 0));
-        let (_, from_b) = b.on_start(body(&fa)).unwrap();
-        let (_, from_a) = a.on_start(body(&fb)).unwrap();
-        a.on_answer(body(&from_b)).unwrap();
-        b.on_answer(body(&from_a)).unwrap();
+        let (fa, fb) = (a.start("b", 0).unwrap(), b.start("a", 0).unwrap());
+        let (_, from_b) = b.on_start(body(&fa), 0, nobody).unwrap();
+        let (_, from_a) = a.on_start(body(&fb), 0, nobody).unwrap();
+        a.on_answer(body(&from_b), 0).unwrap();
+        b.on_answer(body(&from_a), 0).unwrap();
         for _ in 0..5 {
             let d = seal(&a, &b, "a");
             assert!(receive(&mut b, &d).is_some());
@@ -544,6 +601,79 @@ mod tests {
                 w.accept(c);
                 list.insert(c);
                 top = top.max(c);
+            }
+        }
+    }
+
+    #[test]
+    fn an_id_that_is_far_too_long_gets_no_session() {
+        let key = StationKey::new_random();
+        let mut b = pc("b", &key);
+        for id in ["x".repeat(60_000), "x".repeat(121), String::new(), "a\nb".into()] {
+            let first = pc(&id, &key).start("b", 0).unwrap();
+            assert!(b.on_start(body(&first), 0, nobody).is_none());
+        }
+        assert!(b.all().is_empty());
+        // More than a datagram holds is an error, and no panic.
+        assert!(pc(&"x".repeat(70_000), &key).start("b", 0).is_none());
+        assert!(pc("a", &key).start(&"b".repeat(70_000), 0).is_none());
+        assert!(b.on_start(body(&pc(&"x".repeat(120), &key).start("b", 0).unwrap()), 0, nobody).is_some());
+    }
+
+    #[test]
+    fn many_invented_ids_keep_few_sessions_and_push_no_member_out() {
+        let key = StationKey::new_random();
+        let mut b = pc("b", &key);
+        let members = ["m1", "m2", "m3", "m4", "m5"];
+        let known = |id: &str| members.contains(&id);
+        let mut greet = |id: &str, now: u64| b.on_start(body(&pc(id, &key).start("b", 0).unwrap()), now, known).is_some();
+        members.iter().for_each(|m| assert!(greet(m, 0)));
+        for i in 0..1000 {
+            assert!(greet(&format!("x{i}"), i));
+        }
+        let mut ids: Vec<_> = b.held.keys().map(String::as_str).collect();
+        ids.sort();
+        assert_eq!(ids, ["m1", "m2", "m3", "m4", "m5", "x996", "x997", "x998", "x999"]);
+        assert_eq!(b.all().len(), 9);
+        b.expire(SESSION_LASTS_NS + 998);
+        assert_eq!(b.held.keys().collect::<Vec<_>>(), ["x999"]);
+    }
+
+    #[test]
+    fn a_session_ends_when_nothing_comes_through_it() {
+        const S: u64 = 1_000_000_000;
+        let key = StationKey::new_random();
+        let (mut a, mut b) = (pc("a", &key), pc("b", &key));
+        link(&mut a, &mut b);
+        let s = a.current("b").unwrap().clone();
+        for t in 1..60 {
+            assert!(a.confirm(&s, t * S));
+            a.expire(t * S + S / 2);
+        }
+        a.expire(68 * S);
+        assert!(a.current("b").is_some());
+        a.expire(69 * S);
+        assert!(a.all().is_empty() && !a.confirm(&s, 69 * S));
+    }
+
+    #[test]
+    fn sound_that_was_held_back_is_refused_once_later_messages_have_come() {
+        const S: u64 = 1_000_000_000;
+        let key = StationKey::new_random();
+        let (mut a, mut b) = (pc("a", &key), pc("b", &key));
+        link(&mut a, &mut b);
+        let all = b.all();
+        let open = |d: &[u8], now| super::open(&all, d, &mut [0; 200], now).is_some();
+        // Sound and a message every half second. In order, however late, everything counts.
+        let sound: Vec<_> = (0..40).map(|_| [seal(&a, &b, "\x02sound"), seal(&a, &b, "\x02more"), seal(&a, &b, "\x01message")]).collect();
+        for (i, [first, _, message]) in (0..).zip(&sound) {
+            let now = 5 * S + i * S / 2;
+            assert!(open(first, now) && open(message, now));
+            // A second late is a slow network, five seconds late is somebody who kept it.
+            if i >= 2 && i % 2 == 0 {
+                assert!(open(&sound[i as usize - 2][1], now), "{i}");
+            } else if i >= 10 {
+                assert!(!open(&sound[i as usize - 10][1], now), "{i}");
             }
         }
     }

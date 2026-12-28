@@ -16,11 +16,13 @@ use std::sync::Arc;
 
 use crate::control::{Goodbye, Line, Message};
 use crate::pairing::SavedMember;
-use crate::secure::{OVERHEAD, Session, Sessions, StationKey};
+use crate::secure::{OVERHEAD, SESSION_LASTS_NS, Session, Sessions, StationKey};
 use crate::shared::{Shared, knows_boards};
-use crate::wire::{Age, Beacon, Kind};
+use crate::wire::{Age, Beacon, Kind, good_id};
 
 const LOST_AFTER_NS: u64 = 3_000_000_000;
+/// A member that has been silent for so long is gone, whatever it does next.
+const GONE_AFTER_NS: u64 = SESSION_LASTS_NS;
 const FORGET_AFTER_NS: u64 = 25_000_000_000;
 const GREET_EVERY_NS: u64 = 2_000_000_000;
 /// A linking takes a moment; before this there is no reason to worry anybody.
@@ -65,7 +67,7 @@ pub enum Event {
     Boards(Shared),
     /// The member with this id pulled these lines on purpose.
     LinesPulled(String, Vec<String>),
-    /// The member with this id closed ShackPatch, or is no longer with us.
+    /// The member with this id closed ShackPatch, is no longer with us, or has been silent for long.
     Gone(String),
     /// This member left the station.
     MemberLeft(String),
@@ -91,6 +93,8 @@ struct Member {
     /// When it last greeted us with the right key.
     knocked_ns: Option<u64>,
     hello_ns: Option<u64>,
+    /// Its silence has been told.
+    gone: bool,
     hears_us: bool,
     shows_us: bool,
     /// Which ShackPatch it runs; empty if it did not say.
@@ -138,7 +142,7 @@ impl Link {
     pub fn enter(&mut self, key: StationKey, members: Vec<SavedMember>) {
         self.leave();
         self.sessions = Some(Sessions::new(key, self.id.clone()));
-        for m in members.into_iter().filter(|m| m.id != self.id) {
+        for m in members.into_iter().filter(|m| m.id != self.id && good_id(&m.id)) {
             self.members.insert(m.id, Member { name: m.name, addr: m.address, ..Member::default() });
         }
     }
@@ -222,9 +226,14 @@ impl Link {
         self.members.get(id).is_some_and(|m| m.offer.resting.iter().any(|r| r == label))
     }
 
-    /// The lines each member last offered, also when its messages have stopped for a moment.
-    pub fn last_lines(&self) -> impl Iterator<Item = (&String, &Line)> {
-        self.members.iter().flat_map(|(id, m)| m.offer.lines.iter().map(move |l| (id, l)))
+    /// The lines that sound may come in for: those of the members that are on. Without a fresh hello
+    /// there is no saying when it was made.
+    pub fn open_lines(&self, now: u64) -> impl Iterator<Item = (&String, &Line)> {
+        self.members.keys().flat_map(move |id| self.lines(id, now).iter().map(move |l| (id, l)))
+    }
+
+    pub fn is_member(&self, id: &str) -> bool {
+        self.members.contains_key(id)
     }
 
     /// Where sound for each linked member goes.
@@ -270,10 +279,23 @@ impl Link {
         Beacon { id: self.id.clone(), name: self.name.clone(), reply, adding }
     }
 
+    /// Members that went off without a goodbye, each told once: the power failed, the network went, or
+    /// that PC or this one was asleep.
+    pub fn silent(&mut self, now: u64) -> Vec<Event> {
+        let silent = |m: &Member| !m.gone && m.hello_ns.is_some() && !fresh(m.hello_ns, now, GONE_AFTER_NS);
+        let gone = self.members.iter_mut().filter(|(_, m)| silent(m));
+        gone.map(|(id, m)| {
+            m.gone = true;
+            Event::Gone(id.clone())
+        })
+        .collect()
+    }
+
     /// Forgets PCs that have been silent for a while, and greets members that are not linked.
     pub fn tick(&mut self, now: u64) -> Vec<(SocketAddr, Vec<u8>)> {
         self.found.retain(|_, f| now.saturating_sub(f.last_ns) < FORGET_AFTER_NS);
         let Some(sessions) = &mut self.sessions else { return vec![] };
+        sessions.expire(now);
         let mut out = vec![];
         for (id, m) in &mut self.members {
             if fresh(m.hello_ns, now, LOST_AFTER_NS) || fresh(m.greeted_ns, now, GREET_EVERY_NS) {
@@ -282,7 +304,7 @@ impl Link {
             let nearby = self.found.get(id).map(|f| f.addr).filter(|a| Some(*a) != m.addr);
             for to in m.addr.into_iter().chain(nearby) {
                 m.greeted_ns = Some(now);
-                out.push((to, sessions.start(id, now)));
+                out.extend(sessions.start(id, now).map(|d| (to, d)));
             }
         }
         out
@@ -305,14 +327,14 @@ impl Link {
         let Some(sessions) = &mut self.sessions else { return vec![] };
         match kind {
             Kind::Start => {
-                let Some((id, answer)) = sessions.on_start(body) else { return vec![] };
+                let Some((id, answer)) = sessions.on_start(body, now, |id| self.members.contains_key(id)) else { return vec![] };
                 if let Some(m) = self.members.get_mut(&id) {
                     m.knocked_ns = Some(now);
                 }
                 vec![Event::Send(from, answer)]
             }
             Kind::Answer => {
-                if let Some(m) = sessions.on_answer(body).and_then(|id| self.members.get_mut(&id)) {
+                if let Some(m) = sessions.on_answer(body, now).and_then(|id| self.members.get_mut(&id)) {
                     m.addr = Some(from);
                     self.hurry = true;
                 }
@@ -326,7 +348,7 @@ impl Link {
     pub fn on_message(&mut self, session: &Arc<Session>, m: Message, from: SocketAddr, now: u64) -> Vec<Event> {
         let mut events = vec![];
         let id = &session.member;
-        if !self.sessions.as_mut().is_some_and(|s| s.confirm(session)) {
+        if !self.sessions.as_mut().is_some_and(|s| s.confirm(session, now)) {
             return events;
         }
         match m {
@@ -349,7 +371,7 @@ impl Link {
                 if !fresh(m.hello_ns, now, LOST_AFTER_NS) {
                     self.hurry = true;
                 }
-                m.hello_ns = Some(now);
+                (m.hello_ns, m.gone) = (Some(now), false);
                 m.version = version;
                 (m.hears_us, m.shows_us) = (hears, shows);
                 let kept = |old: &String| lines.iter().any(|l| l.label == *old) || resting.contains(old);
@@ -468,7 +490,7 @@ mod tests {
                 }
                 Datagram::Message(Kind::Sealed, _) => {
                     let (all, mut out) = (self.link.sessions(), vec![0; d.len()]);
-                    let Some((s, n)) = open(&all, d, &mut out) else { return vec![] };
+                    let Some((s, n)) = open(&all, d, &mut out, now) else { return vec![] };
                     self.link.on_message(s, Message::decode(&out[..n]).unwrap(), from, now)
                 }
                 Datagram::Message(k, body) => self.link.on_greeting(k, body, from, now),
@@ -479,7 +501,7 @@ mod tests {
                 match e {
                     Event::Send(to, d) => out.push((to, d)),
                     Event::Boards(b) => {
-                        self.boards.merge(&b);
+                        self.boards.merge(&b, 1000);
                     }
                     e => self.events.push(e),
                 }
@@ -499,7 +521,7 @@ mod tests {
             let mut air: Vec<(SocketAddr, SocketAddr, Vec<u8>)> = vec![];
             for p in pcs.iter_mut() {
                 let mut out = p.link.tick(now);
-                if now % (S / 2) == 0 || p.link.hurry {
+                if now.is_multiple_of(S / 2) || p.link.hurry {
                     out.extend(p.hellos(now));
                 }
                 air.extend(out.into_iter().map(|(to, d)| (addr(p.n), to, d)));
@@ -631,13 +653,18 @@ mod tests {
         b.events.clear();
         run(&mut [&mut b], 2 * S, 9 * S, all);
         assert_eq!((b.lines(1, 9 * S), b.status(1, 9 * S)), (&[][..], Status::Looking));
-        assert_eq!(b.link.last_lines().count(), 1);
+        assert_eq!(b.link.open_lines(4 * S).count(), 1);
+        // Sound that somebody kept and sends now does not count.
+        assert_eq!(b.link.open_lines(6 * S).count(), 0);
+        assert!(!b.link.sessions().is_empty());
+        run(&mut [&mut b], 9 * S, 16 * S, all);
+        assert!(b.link.sessions().is_empty());
         // It restarts with a new stream id: same line, nothing pulled, new keys, no help needed.
         let mut a = pc(1, &key, &[2]);
         (a.lines, a.resting) = (vec![line("Tone", 9)], vec!["Mic".into()]);
-        run(&mut [&mut a, &mut b], 9 * S, 12 * S, all);
-        assert_eq!((b.lines(1, 12 * S), b.events.len()), (&[line("Tone", 9)][..], 0));
-        assert_eq!(a.status(2, 12 * S), Status::Linked);
+        run(&mut [&mut a, &mut b], 16 * S, 19 * S, all);
+        assert_eq!((b.lines(1, 19 * S), b.events.len()), (&[line("Tone", 9)][..], 0));
+        assert_eq!(a.status(2, 19 * S), Status::Linked);
     }
 
     #[test]
@@ -648,7 +675,6 @@ mod tests {
         let tape = run(&mut [&mut a, &mut b], 0, 3 * S, all);
         assert!(tape.len() > 10);
         // Against both PCs as they run, and against both after a restart.
-        let lines = b.lines(1, 3 * S).to_vec();
         let (mut a2, mut b2) = (pc(1, &key, &[2]), pc(2, &key, &[1]));
         for (now, from, to, d) in &tape {
             for p in [&mut a, &mut b, &mut a2, &mut b2].into_iter().filter(|p| addr(p.n) == *to) {
@@ -659,10 +685,54 @@ mod tests {
             assert!(!matches!(p.status(other, 23 * S), Status::Linked | Status::ShowsAnother));
             assert!(p.lines(other, 23 * S).is_empty() && p.events.is_empty() && p.link.targets(23 * S).is_empty());
         }
-        assert!(b.link.last_lines().map(|l| l.1).eq(&lines));
+        assert_eq!(b.link.open_lines(23 * S).count(), 0);
         // And the real ones still find each other.
         run(&mut [&mut a2, &mut b], 23 * S, 27 * S, all);
         assert_eq!(b.status(1, 27 * S), Status::Linked);
+    }
+
+    #[test]
+    fn a_member_that_goes_silent_is_gone_once() {
+        let key = StationKey::new_random();
+        let (mut a, mut b, mut c) = (pc(1, &key, &[2, 3]), pc(2, &key, &[1, 3]), pc(3, &key, &[1, 2]));
+        run(&mut [&mut a, &mut b, &mut c], 0, 2 * S, all);
+        // One that never was on cannot go.
+        a.link.members.insert("id9".into(), Member::default());
+        run(&mut [&mut a, &mut c], 2 * S, 11 * S, all);
+        assert_eq!(a.link.silent(11 * S), []);
+        // A short break is none.
+        run(&mut [&mut a, &mut b, &mut c], 11 * S, 14 * S, all);
+        assert_eq!(a.status(2, 14 * S), Status::Linked);
+        run(&mut [&mut a, &mut c], 14 * S, 25 * S, all);
+        assert_eq!(a.link.silent(25 * S), [Event::Gone("id2".into())]);
+        assert_eq!(a.link.silent(26 * S), []);
+        // It comes back, and says goodbye this time.
+        run(&mut [&mut a, &mut b, &mut c], 25 * S, 28 * S, all);
+        for (to, d) in b.link.byes(Goodbye::Closing) {
+            if to == addr(1) {
+                a.receive(&d, addr(2), 28 * S);
+            }
+        }
+        assert_eq!(a.events.pop(), Some(Event::Gone("id2".into())));
+        // This PC slept for eight hours: everybody else is gone, for all it knows.
+        let night = 28 * S + 8 * 3600 * S;
+        assert_eq!(a.link.silent(night), [Event::Gone("id3".into())]);
+        assert!(a.link.open_lines(night).next().is_none() && a.link.targets(night).is_empty());
+        run(&mut [&mut a, &mut b, &mut c], night, night + 3 * S, all);
+        assert!([2, 3].iter().all(|n| a.status(*n, night + 3 * S) == Status::Linked));
+    }
+
+    #[test]
+    fn a_member_with_an_endless_id_is_none() {
+        let key = StationKey::new_random();
+        let (mut a, mut b) = (pc(1, &key, &[]), pc(2, &key, &[1]));
+        b.link.id = "x".repeat(60_000);
+        b.link.enter(StationKey::from_bytes(key.bytes()).unwrap(), vec![saved(1)]);
+        run(&mut [&mut a, &mut b], 0, 3 * S, all);
+        assert!(a.link.members().is_empty() && a.link.sessions().is_empty() && a.events.is_empty());
+        // Nor if an older version put it in the settings.
+        a.link.enter(key, vec![SavedMember { id: "x".repeat(121), name: "X".into(), address: None }, saved(3)]);
+        assert_eq!(a.link.members(), [saved(3)]);
     }
 
     #[test]

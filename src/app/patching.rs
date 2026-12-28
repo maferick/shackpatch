@@ -34,7 +34,7 @@ use super::recv::run_clocked;
 use super::taps::{Key, OpenInputs, Tap};
 use super::transmit::Gated;
 use super::stalls::Stalls;
-use super::{now_ns, use_audio_priority};
+use super::{fault, now_ns, use_audio_priority};
 
 pub const FRAME: usize = 480;
 const RETRY: Duration = Duration::from_secs(2);
@@ -126,6 +126,8 @@ enum From {
     Device(Tap),
 }
 
+// One per cord, so its size does not matter.
+#[allow(clippy::large_enum_variant)]
 enum Out {
     /// To the PC with this id.
     Network(Arc<Board>, String),
@@ -139,10 +141,10 @@ fn pump(mut from: From, mut out: Out, stream: u32, knobs: Arc<Knobs>, flow: Arc<
     let mut started = false;
     let mut stalls = Stalls::new("cord");
     let mut copies = Twice::default();
-    while !stop.load(Relaxed) {
+    while !stop.load(Relaxed) && !fault::down() {
         packetizer.set_gain_db(f32::from_bits(knobs.gain_db.load(Relaxed)));
         let now = now_ns();
-        loop {
+        for _ in 0..WIRE_RATE {
             let s = match &mut from {
                 From::Tone(i) => i.next(now),
                 From::Device(t) => t.next().map(|pair| {
@@ -251,7 +253,7 @@ impl Running {
                 let wav = test.record_to.map(|dir| dir.join(file));
                 let stop = run.stop.clone();
                 run.threads.push(spawn(move || {
-                    let _ = run_clocked(render, wav.as_deref(), || stop.load(Relaxed));
+                    let _ = run_clocked(render, wav.as_deref(), || stop.load(Relaxed) || fault::down());
                 }));
                 Some(intake)
             }
@@ -446,8 +448,16 @@ pub fn run(board: &Arc<Board>) {
     let mut last_save = Instant::now();
     let (mut captures, mut playbacks, mut talking) = (vec![], vec![], vec![]);
     let mut asked = BTreeSet::new();
+    let mut last_round = now_ns();
 
     while !board.stopping() {
+        fault::here("patching");
+        let now = now_ns();
+        if now - last_round > DISARM_AFTER.as_nanos() as u64 {
+            // Nobody can have watched the transmitter meanwhile.
+            board.disarm(|_| true, "this PC was asleep, or stood still");
+        }
+        last_round = now;
         let scan = scanned.is_none_or(|t| t.elapsed() > DEVICE_SCAN);
         if scan {
             // If Windows cannot list devices for a moment, keep the previous list.
@@ -458,7 +468,7 @@ pub fn run(board: &Arc<Board>) {
             seen.captures.clone_from(&captures);
             seen.playbacks.clone_from(&playbacks);
         }
-        let config = board.config().clone();
+        let config = board.config();
         let wanted = wanted_programs(board, &config);
         // A new cord should not have to wait for the next look.
         if scan || wanted != asked {

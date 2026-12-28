@@ -3,6 +3,7 @@ pub mod board;
 pub mod cables;
 pub mod config;
 pub mod devices;
+pub mod fault;
 pub mod firewall;
 pub mod http;
 pub mod input;
@@ -22,15 +23,32 @@ pub mod tray_icon;
 pub mod update;
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
-/// Nanoseconds since the program first asked.
+/// How much longer this PC seems to have slept, for tests.
+static SLEPT_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Nanoseconds since the program first asked. Goes on while the PC sleeps, so it can jump by hours.
 pub fn now_ns() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
-    START.get_or_init(Instant::now).elapsed().as_nanos() as u64
+    START.get_or_init(Instant::now).elapsed().as_nanos() as u64 + SLEPT_NS.load(Relaxed)
+}
+
+/// For test scripts: as if this PC wakes up after this many hours.
+pub fn pretend_sleep(hours: f64) {
+    SLEPT_NS.fetch_add((hours * 3.6e12) as u64, Relaxed);
+}
+
+/// What makes sound by the clock may fall behind when the PC is busy, and catches up. Being more than
+/// this behind means that the PC slept, or that the program stood still. Then it goes on from now.
+pub const BACKLOG_NS: u64 = 1_000_000_000;
+
+/// How much of something has been made: `made`, unless that is more than a second behind `due`.
+pub fn catch_up(made: u64, due: u64, per_second: u64) -> u64 {
+    if due.saturating_sub(made) > per_second { due } else { made }
 }
 
 static STOP: AtomicBool = AtomicBool::new(false);

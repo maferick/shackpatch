@@ -32,7 +32,7 @@ fn date() -> String {
     let given = std::env::var("SOURCE_DATE_EPOCH").ok().and_then(|s| s.parse::<u64>().ok());
     let seconds = given.unwrap_or_else(|| SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()));
     let (mut days, mut year) = (seconds / 86_400, 1970);
-    let leap = |y: u64| y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let leap = |y: u64| y.is_multiple_of(4) && (!y.is_multiple_of(100) || y.is_multiple_of(400));
     while days >= 365 + u64::from(leap(year)) {
         days -= 365 + u64::from(leap(year));
         year += 1;
@@ -58,6 +58,9 @@ fn main() {
     let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
     // Otherwise the program names the folder its debug file was made in.
     println!("cargo:rustc-link-arg-bins=/PDBALTPATH:shackpatch.pdb");
+    // The libraries it needs come from Windows' own folder. Otherwise one with the same name next to
+    // the program, in Downloads for example, would go first.
+    println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
     println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
     println!("cargo:rustc-link-arg-bins=/MANIFESTINPUT:{dir}\\shackpatch.manifest");
 }
