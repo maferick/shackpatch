@@ -96,6 +96,8 @@ did.
   others say **"Update ..."** with its name. Its sound goes on as before.
 - **A PC with 0.2** links to only one other PC. To choose which one until you update it, use **Put on the
   board** in its settings.
+- **PCs with 0.6.0 and 0.6.2 work together.** What a device is set to on the other PC only shows when both
+  have 0.6.2.
 - If the new version does not start, the old one comes back by itself.
 - **Going back from 0.4 to 0.3** keeps all your cords and boards. Only which boards were the station's is
   forgotten.

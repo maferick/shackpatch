@@ -60,8 +60,8 @@ picture for each step. In short:
 
 This is an early version. Read this before you connect a transmitter.
 
-- **Not yet tried with a real radio.** It has been tested with up to four copies on one PC, and with a
-  real VB-CABLE. Real separate PCs, a real radio interface and long sessions still have to be tried.
+- **Tried at one real station so far.** Two PCs, with the sound of a receiver going from one into WSJT-X on
+  the other. Sending to a transmitter through ShackPatch and long sessions still have to be tried.
 - **Tested on Windows 11 only.**
 - **Only PCs you paired can link**, and everything between them is encrypted. That part has not been
   checked by a security professional. [Security](docs/security.md) says what it does and does not
