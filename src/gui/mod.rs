@@ -22,7 +22,7 @@ use anyhow::{Result, anyhow};
 use eframe::egui::{self, Align, Layout, RichText, Stroke, Ui};
 use egui_phosphor::regular as icon;
 
-use crate::app::board::{Board, LinkView, PatchView};
+use crate::app::board::{Board, Drops, LinkView, PatchView};
 use crate::app::cables::Cables;
 use crate::app::config::{Config, Dest, Patch, Source};
 use crate::app::firewall::Verdict;
@@ -62,7 +62,7 @@ pub struct Snapshot {
     levels: BTreeMap<Source, f32>,
     mono: BTreeSet<String>,
     armed: BTreeSet<Dest>,
-    drops: usize,
+    drops: Drops,
     minutes_up: u64,
     firewall: Option<Verdict>,
     problems: Vec<String>,
@@ -345,6 +345,9 @@ impl Window {
             println!("   line to {:?}: {}", pc.name, s.line_text(pc).0);
             for r in s.incoming(pc) {
                 println!("   incoming {:?} from {:?} color {:?} present {}", r.title, pc.name, s.color_of(&r.what), r.present);
+                if let Some(set) = s.setting_there(&r.what) {
+                    println!("     set to {set} there");
+                }
             }
         }
         let tag = |t: Option<rows::Tag>| t.map_or(String::new(), |t| format!(" [{t:?}]"));

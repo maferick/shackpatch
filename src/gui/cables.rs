@@ -2,6 +2,8 @@
 
 use eframe::egui::{Align, Label, Layout, RichText, Ui};
 
+use shackpatch::control::Setting;
+
 use super::details::small;
 use super::rows::{Row, Side};
 use super::rows::Tag;
@@ -56,6 +58,22 @@ fn who_plays(c: &Cable) -> Option<String> {
     (!c.players.is_empty()).then(|| verb(&names(&c.players), "is quiet now", "are quiet now"))
 }
 
+/// Short, for a row.
+const UNEQUAL: &str = "Its two sides are set differently";
+
+/// A quiet word about a cable that is set the same on both sides, but not to this.
+fn advice(c: &Cable) -> Option<&'static str> {
+    let rates = (c.play_set?.rate, c.record_set?.rate);
+    (rates.0 == rates.1 && rates.0 != 48_000).then_some("The WSJT-X guide recommends 48000 Hz.")
+}
+
+/// What Windows has both ends set to.
+fn both_settings(c: &Cable) -> Option<String> {
+    let end = |name: &str, s: Option<Setting>| Some(format!("{} {}", split_name(name).0, s?));
+    let ends: Vec<String> = [end(&c.play_name, c.play_set), end(&c.record_name, c.record_set)].into_iter().flatten().collect();
+    (!ends.is_empty()).then(|| format!("Windows setting: {}.", ends.join("; ")))
+}
+
 impl Snapshot {
     /// Puts the cable's news on the second line of a row. The main thing is which name to pick in
     /// the other program, until a program has done so.
@@ -74,6 +92,7 @@ impl Snapshot {
             Some(Problem::Default) => "All Windows sounds go in here".into(),
             Some(Problem::Itself(n)) => format!("{n} hears itself"),
             Some(Problem::Double(n)) => format!("{n} arrives twice"),
+            Some(Problem::Unequal(..)) => UNEQUAL.into(),
             Some(Problem::Mixed(s)) => format!("Mixes {} sounds", s.len()),
             None => match who_listens(c) {
                 Some(who) => who,
@@ -97,6 +116,7 @@ impl Snapshot {
             Some(Problem::BothEnds) => "Both ends are used here".into(),
             Some(Problem::Itself(n)) => format!("{n} hears itself"),
             Some(Problem::Double(n)) => format!("{n} arrives twice"),
+            Some(Problem::Unequal(..)) => UNEQUAL.into(),
             Some(_) => "All Windows sounds come out here".into(),
             None => match who_plays(c) {
                 Some(who) => who,
@@ -124,6 +144,8 @@ impl Snapshot {
             (format!("Plays to {radio} by itself too"), true)
         } else if t.volume == 0 {
             ("Muted in the Windows volume mixer".into(), true)
+        } else if !t.part_of.is_empty() {
+            (format!("The sound of {}", listed(&t.part_of)), false)
         } else if t.copies > 1 {
             (format!("Runs {} times, heard together", t.copies), false)
         } else if on.is_empty() {
@@ -224,6 +246,13 @@ impl Snapshot {
             Problem::Double(n) => format!(
                 "{n} reaches the same place twice: through this cable and as \"Sound from {n}\". Pull one of the two cords."
             ),
+            Problem::Unequal(play, record) => format!(
+                "The two sides of this cable are set differently in Windows: {play} Hz where programs play, {record} Hz where \
+                 programs listen. Set both the same in Windows sound settings: open \"{}\" and \"{}\" there, and look under \
+                 Format or on the tab Advanced. The WSJT-X guide recommends 48000 Hz.",
+                split_name(&c.play_name).0,
+                split_name(&c.record_name).0
+            ),
             Problem::Mixed(from) => {
                 format!("{} go into this cable together. The program at the other end hears them mixed.", sources(from))
             }
@@ -302,7 +331,7 @@ impl Window {
             let color = if matches!(p, Problem::Mixed(_)) { pal.ink } else { pal.warn_text };
             ui.add(Label::new(RichText::new(s.explain(c, &p)).color(color)).wrap());
             match p {
-                Problem::Default => self.sound_settings(ui),
+                Problem::Default | Problem::Unequal(..) => self.sound_settings(ui),
                 Problem::BothEnds if !s.cables.no_program_sound => {}
                 Problem::BothEnds | Problem::Mixed(_) if advice => {
                     let (text, none_left) = s.another();
@@ -334,6 +363,12 @@ impl Window {
         };
         ui.add(Label::new(how).wrap());
         small(ui, format!("{who}."));
+        if let Some(text) = both_settings(c) {
+            small(ui, text);
+        }
+        if let Some(text) = advice(c) {
+            small(ui, text);
+        }
         if !playback && !s.cables.no_program_sound {
             small(ui, s.easier(c));
         }
@@ -368,6 +403,15 @@ impl Window {
         if t.is_none() {
             ui.add(Label::new(format!("{name} does not run now. Its sound arrives by itself when it does.")).wrap());
         }
+        if let Some(t) = t.filter(|t| !t.part_of.is_empty()) {
+            let new: Vec<String> = t.part_of.iter().map(|p| format!("\"Sound from {p}\"")).collect();
+            ui.add(Label::new(format!(
+                "This is the built-in browser of {}. Cords from it keep working. For a new cord, use {} instead.",
+                listed(&t.part_of),
+                new.join(" or ")
+            )).wrap());
+            return;
+        }
         small(ui, format!(
             "This is what {name} plays, and nothing else. In {name}, pick an output you do not listen to, such as your \
              speakers with the sound off. Muting that output does not matter here."
@@ -394,7 +438,8 @@ impl Window {
                 ui.label(RichText::new(format!("{}:", short_name(c))).font(strong(15.0)));
                 ui.label(text);
             });
-            small(ui, format!("In: {}. Out: {}.", split_name(&c.play_name).0, split_name(&c.record_name).0));
+            let end = |name: &str, s: Option<Setting>| split_name(name).0 + &s.map_or(String::new(), |s| format!(" at {} Hz", s.rate));
+            small(ui, format!("In: {}. Out: {}.", end(&c.play_name, c.play_set), end(&c.record_name, c.record_set)));
             self.problems(ui, s, c, false);
             ui.add_space(4.0);
         }
@@ -452,7 +497,7 @@ mod tests {
             levels: BTreeMap::new(),
             mono: BTreeSet::new(),
             armed: BTreeSet::new(),
-            drops: 0,
+            drops: Default::default(),
             minutes_up: 0,
             firewall: None,
             problems: vec![],
@@ -477,6 +522,44 @@ mod tests {
         assert_eq!(line_of(&s, &input("A")), ("In your program, pick \"CABLE-A Output\"".into(), false));
         s = pc(&["A"], vec![(Source::Capture(LINE.into()), input("A"))]);
         assert_eq!(line_of(&s, &input("A")), ("Nothing listens yet. Pick \"CABLE-A Output\" there".into(), false));
+    }
+
+    #[test]
+    fn a_program_that_only_keeps_both_ends_open_is_listening() {
+        let mut s = pc(&["A"], vec![(Source::Capture(LINE.into()), input("A"))]);
+        let router = |heard| User { name: "Router".into(), part: None, pid: 1, active: true, heard, volume: 100 };
+        (s.cables.list[0].listeners, s.cables.list[0].players) = (vec![router(true)], vec![router(false)]);
+        assert_eq!(line_of(&s, &input("A")), ("Router is listening".into(), false));
+        s.cables.list[0].players = vec![router(true)];
+        assert_eq!(line_of(&s, &input("A")), ("Router hears itself".into(), true));
+    }
+
+    #[test]
+    fn says_that_the_sides_of_a_cable_differ_and_where_to_change_it() {
+        let mut s = pc(&["A"], vec![]);
+        let mut set = |play, record| {
+            let set = |rate| Some(Setting { rate, bits: 16, channels: 2 });
+            (s.cables.list[0].play_set, s.cables.list[0].record_set) = (set(play), set(record));
+            let c = &s.cables.list[0];
+            let story = c.problems(&[]).first().map(|p| s.explain(c, p));
+            (line_of(&s, &input("A")), both_settings(c).unwrap(), story, advice(c))
+        };
+        // As it was at a real station.
+        let (row, both, story, quiet) = set(44_100, 48_000);
+        assert_eq!(quiet, None);
+        assert_eq!(row, ("Its two sides are set differently".into(), true));
+        assert_eq!(both, "Windows setting: CABLE-A Input 44100 Hz, 16 bit, 2 channels; CABLE-A Output 48000 Hz, 16 bit, 2 channels.");
+        assert_eq!(
+            story.unwrap(),
+            "The two sides of this cable are set differently in Windows: 44100 Hz where programs play, 48000 Hz where programs \
+             listen. Set both the same in Windows sound settings: open \"CABLE-A Input\" and \"CABLE-A Output\" there, and look \
+             under Format or on the tab Advanced. The WSJT-X guide recommends 48000 Hz."
+        );
+        let fine = ("In your program, pick \"CABLE-A Output\"".to_string(), false);
+        let (row, _, story, quiet) = set(44_100, 44_100);
+        assert_eq!((row, story, quiet), (fine.clone(), None, Some("The WSJT-X guide recommends 48000 Hz.")));
+        let (row, _, story, quiet) = set(48_000, 48_000);
+        assert_eq!((row, story, quiet), (fine, None, None));
     }
 
     #[test]
@@ -521,7 +604,7 @@ mod tests {
     fn says_where_the_program_is_by_the_name_on_screen() {
         let mut s = pc(&["A"], vec![]);
         assert!(s.easier(&s.cables.list[0]).ends_with("Look below the inputs, in \"Sound from programs, no cable needed\"."));
-        s.cables.list[0].players.push(User { name: "WSJT-X".into(), pid: 1, active: true, volume: 100 });
+        s.cables.list[0].players.push(User { name: "WSJT-X".into(), part: None, pid: 1, active: true, heard: true, volume: 100 });
         Arc::make_mut(&mut s.config).devices.entry(Source::Capture(program_input("WSJT-X")).key()).or_default().pinned = true;
         Arc::make_mut(&mut s.config).chosen = true;
         assert_eq!(s.easier(&s.cables.list[0]), "Easier, and without a cable: \"Sound from WSJT-X\". It is on the board already.");
@@ -531,7 +614,7 @@ mod tests {
     fn a_program_past_the_transmit_switch_gives_a_warning() {
         let radio = Dest::Playback("Speakers (Radio)".into());
         let mut s = pc(&[], vec![]);
-        let mut t = Talker { name: "WSJT-X".into(), copies: 1, plays_on: vec!["Speakers (Radio)".into()], volume: 100 };
+        let mut t = Talker { name: "WSJT-X".into(), copies: 1, part_of: vec![], plays_on: vec!["Speakers (Radio)".into()], volume: 100 };
         assert_eq!(s.program_line(&t), ("Plays to Speakers now".into(), false));
         Arc::make_mut(&mut s.config).devices.entry(radio.key()).or_default().transmit = true;
         assert_eq!(s.program_line(&t), ("Plays to Speakers by itself too".into(), true));

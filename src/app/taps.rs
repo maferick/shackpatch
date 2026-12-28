@@ -158,7 +158,7 @@ impl Origin {
     fn open(key: &Key, test: Option<&TestSettings>) -> Result<(Origin, u16)> {
         if let Some(t) = test.filter(|t| t.pretending()) {
             let mut other = PretendInput { level_db: -120.0, ..PretendInput::default() };
-            if key.how == How::Program && t.pretend_programs.iter().any(|(p, d)| *p == key.name && t.pretend_outputs.contains(d)) {
+            if key.how == How::Program && t.programs().any(|(p, part, d)| (p == key.name || part == Some(&key.name)) && t.pretend_outputs.contains(d)) {
                 other = PretendInput { level_db: -18.0, hz: 1500.0, ..other };
             }
             let p = t.pretend_inputs.iter().find(|p| p.name == key.name && key.how == How::Device).unwrap_or(&other);

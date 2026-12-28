@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use shackpatch::control::Setting;
 use shackpatch::pairing::SavedMember;
 use shackpatch::shared::Shared;
 
@@ -360,7 +361,13 @@ pub struct TestSettings {
     pub pretend_outputs: Vec<String>,
     /// Made-up programs, each with the pretend device it has open. An empty device: it runs, but
     /// without sound.
+    ///
+    /// "Web Radio>Helper" is the program Helper that is only a part of Web Radio.
     pub pretend_programs: Vec<(String, String)>,
+    /// Those of them that have their devices open but play nothing.
+    pub pretend_quiet: Vec<String>,
+    /// What Windows would have the pretend devices set to.
+    pub pretend_settings: BTreeMap<String, Setting>,
     /// The pretend output that Windows uses by default.
     pub pretend_default: Option<String>,
     /// Behave like a Windows that cannot take the sound of one program.
@@ -385,6 +392,14 @@ pub struct TestSettings {
 impl TestSettings {
     pub fn pretending(&self) -> bool {
         !self.pretend_inputs.is_empty() || !self.pretend_outputs.is_empty()
+    }
+
+    /// The made-up programs: name, the part of it that has the device, and the device.
+    pub fn programs(&self) -> impl Iterator<Item = (&str, Option<&str>, &String)> {
+        self.pretend_programs.iter().map(|(p, d)| match p.split_once('>') {
+            Some((name, part)) => (name, Some(part), d),
+            None => (p.as_str(), None, d),
+        })
     }
 }
 

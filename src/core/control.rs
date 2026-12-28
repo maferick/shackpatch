@@ -16,6 +16,33 @@ pub const SOUND: u8 = 2;
 
 const MAX_LINES: usize = 64;
 
+/// What Windows has a sound device set to. ShackPatch carries everything at 48000 Hz whatever it says.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Setting {
+    pub rate: u32,
+    /// 0 if unknown.
+    #[serde(default)]
+    pub bits: u16,
+    pub channels: u16,
+}
+
+impl Setting {
+    /// Whether a real device can have this.
+    pub fn is_likely(&self) -> bool {
+        (1000..=1_000_000).contains(&self.rate) && self.bits <= 64 && (1..=256).contains(&self.channels)
+    }
+}
+
+impl std::fmt::Display for Setting {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{} Hz", self.rate)?;
+        if self.bits > 0 {
+            write!(f, ", {} bit", self.bits)?;
+        }
+        write!(f, ", {} channel{}", self.channels, if self.channels == 1 { "" } else { "s" })
+    }
+}
+
 /// One audio line offered to another PC.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Line {
@@ -29,6 +56,10 @@ pub struct Line {
     /// Number of a colour in the palette all PCs share.
     #[serde(default)]
     pub color: Option<u8>,
+    /// What Windows has its device set to there. Versions before 0.6.2 do not know it, and a source
+    /// that is no device has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setting: Option<Setting>,
 }
 
 impl Line {
@@ -95,6 +126,7 @@ impl Message {
             for l in lines {
                 tidy(&mut l.label);
                 tidy(&mut l.title);
+                l.setting.take_if(|s| !s.is_likely());
             }
             resting.truncate(MAX_LINES);
             resting.iter_mut().for_each(tidy);
@@ -118,6 +150,7 @@ mod tests {
                 stream: 7,
                 title: "Radio receive".into(),
                 color: Some(2),
+                setting: Some(Setting { rate: 44_100, bits: 24, channels: 2 }),
             }],
             resting: vec!["Microphone".into()],
             version: "0.2.0".into(),
@@ -144,5 +177,77 @@ mod tests {
         let Of03::Hello { lines } = serde_json::from_str(&text[1..]).unwrap();
         assert!(lines.is_empty());
         assert!(Message::decode(b"\x02{}").is_none() && Message::decode(b"").is_none());
+    }
+
+    fn hello(lines: Vec<Line>) -> Message {
+        Message::Hello { name: "A".into(), hears: true, shows: true, lines, resting: vec![], version: "0.6.2".into(), boards: Shared::default() }
+    }
+
+    /// A line as 0.6.0 and 0.6.1 know it, in their hello. Copied from there.
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct Line061 {
+        label: String,
+        stream: u32,
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        color: Option<u8>,
+    }
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    #[serde(tag = "type", rename_all = "lowercase")]
+    enum Message061 {
+        Hello {
+            name: String,
+            hears: bool,
+            shows: bool,
+            lines: Vec<Line061>,
+            #[serde(default)]
+            resting: Vec<String>,
+            #[serde(default)]
+            version: String,
+            #[serde(default, skip_serializing_if = "Shared::is_empty")]
+            boards: Shared,
+        },
+        Bye { why: Goodbye },
+    }
+
+    #[test]
+    fn versions_without_the_windows_setting_understand_each_other() {
+        let setting = Some(Setting { rate: 48_000, bits: 16, channels: 2 });
+        let line = Line { label: "Line".into(), stream: 7, title: "Radio".into(), color: Some(1), setting };
+        let sent = hello(vec![line.clone()]).encode();
+        assert!(String::from_utf8_lossy(&sent).contains("\"setting\""));
+        let Message061::Hello { lines, .. } = serde_json::from_slice(&sent[1..]).unwrap() else { panic!() };
+        assert_eq!(lines, [Line061 { label: "Line".into(), stream: 7, title: "Radio".into(), color: Some(1) }]);
+
+        // And what they send, here.
+        let old = Message061::Hello {
+            name: "OLD".into(),
+            hears: true,
+            shows: true,
+            lines,
+            resting: vec![],
+            version: "0.6.1".into(),
+            boards: Shared::default(),
+        };
+        let bytes = [&[CONTROL][..], &serde_json::to_vec(&old).unwrap()].concat();
+        let Some(Message::Hello { lines, .. }) = Message::decode(&bytes) else { panic!() };
+        assert_eq!(lines, [Line { setting: None, ..line.clone() }]);
+        // Without a setting the bytes are the ones of 0.6.1.
+        let Message061::Hello { lines, .. } = old else { panic!() };
+        assert_eq!(serde_json::to_string(&lines[0]).unwrap(), serde_json::to_string(&Line { setting: None, ..line }).unwrap());
+    }
+
+    #[test]
+    fn a_windows_setting_in_words_and_an_impossible_one() {
+        let s = |rate, bits, channels| Setting { rate, bits, channels };
+        assert_eq!(s(48_000, 24, 2).to_string(), "48000 Hz, 24 bit, 2 channels");
+        assert_eq!(s(44_100, 0, 1).to_string(), "44100 Hz, 1 channel");
+        for odd in [s(0, 16, 2), s(4_000_000_000, 16, 2), s(48_000, 16, 0), s(48_000, 9999, 2)] {
+            let sent = hello(vec![Line { label: "L".into(), setting: Some(odd), ..Line::default() }]).encode();
+            let Some(Message::Hello { lines, .. }) = Message::decode(&sent) else { panic!() };
+            assert_eq!((lines.len(), lines[0].setting), (1, None));
+        }
     }
 }

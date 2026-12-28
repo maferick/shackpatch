@@ -70,6 +70,15 @@ pub struct PatchView {
     pub numbers: Vec<(&'static str, String)>,
 }
 
+/// The sound that went missing in the last ten minutes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Drops {
+    /// How often it began. Sound that keeps dropping counts once.
+    pub count: usize,
+    /// How long it kept dropping, all times together, in steps of five seconds.
+    pub seconds: u64,
+}
+
 /// What the background threads have found out.
 #[derive(Default)]
 pub struct Seen {
@@ -80,8 +89,7 @@ pub struct Seen {
     pub levels: BTreeMap<Source, f32>,
     /// Inputs that turned out to have one channel.
     pub mono: BTreeSet<String>,
-    /// Dropouts in the last ten minutes.
-    pub drops: usize,
+    pub drops: Drops,
     /// None until checked.
     pub firewall: Option<Verdict>,
     pub port_error: Option<String>,
@@ -1018,6 +1026,7 @@ impl Board {
                 title: c.title(&p.from),
                 color: c.color(&p.from),
                 label: p.from.label(),
+                setting: self.cables.lock().unwrap().setting_in(&p.from),
             });
         }
         for p in c.boards.iter().flat_map(|b| &b.patches).filter(|p| !c.patches().contains(p)) {
@@ -1108,7 +1117,7 @@ fn watch_firewall(board: &Arc<Board>) {
 
 #[cfg(test)]
 mod tests {
-    use shackpatch::control::Message;
+    use shackpatch::control::{Message, Setting};
     use shackpatch::wire::{self, Datagram};
 
     use super::*;
@@ -1568,6 +1577,23 @@ mod tests {
     }
 
     #[test]
+    fn a_line_says_what_windows_has_its_device_set_to() {
+        let b = board();
+        let program = Source::Capture(crate::app::config::program_input("WSJT-X"));
+        for s in [mic(), program, Source::Loopback("Speakers".into()), Source::Tone] {
+            b.patch(s, to_b()).unwrap();
+        }
+        let set = |rate| Setting { rate, bits: 16, channels: 2 };
+        {
+            let mut c = b.cables.lock().unwrap();
+            c.record_sets.insert("Mic".into(), set(48_000));
+            c.play_sets.insert("Speakers".into(), set(44_100));
+        }
+        let told: Vec<_> = b.offered()["b"].lines.iter().map(|l| l.setting.map(|s| s.rate)).collect();
+        assert_eq!(told, [Some(48_000), None, Some(44_100), None]);
+    }
+
+    #[test]
     fn one_input_goes_to_several_pcs_and_a_line_is_not_passed_on() {
         let b = board();
         b.change(|c| c.pcs.extend([("b".into(), "RADIO-PC".into()), ("c".into(), "LAPTOP".into())]));
@@ -1819,7 +1845,7 @@ mod tests {
         let shackpatch::link::Event::Send(_, answer) = answer else { panic!() };
         there.on_greeting(Kind::Answer, &answer[wire::HEAD..], from, 0);
         let session = b.link.lock().unwrap().sessions()[0].clone();
-        let line = Line { label: "Mic".into(), title: "Voice".into(), color: Some(3), stream: 1 };
+        let line = Line { label: "Mic".into(), title: "Voice".into(), color: Some(3), stream: 1, setting: None };
         let hello = |lines| Message::Hello { name: "A".into(), hears: true, shows: true, lines, resting: vec![], version: String::new(), boards: Shared::default() };
         let tell = |lines| b.link.lock().unwrap().on_message(&session, hello(lines), from, now_ns());
         tell(vec![line.clone()]);

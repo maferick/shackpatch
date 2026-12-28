@@ -2,13 +2,16 @@
 //! them, and whether something is plugged in the wrong way. Also which programs there are to take
 //! the sound of. Only reads; Windows is never changed.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use shackpatch::control::Setting;
+use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 use windows::Win32::Media::Audio::*;
-use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree};
+use windows::Win32::System::Variant::VT_BLOB;
+use windows::Win32::System::Com::{STGM_READ, CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree};
 use windows::core::{Interface, PCWSTR, PWSTR};
 
 use super::board::Board;
@@ -31,11 +34,23 @@ pub struct End {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct User {
     pub name: String,
+    /// The helper program that really has the device open, if `name` is the program it belongs to.
+    pub part: Option<String>,
     pub pid: u32,
     /// Sound is running. Otherwise the program is there, but silent.
     pub active: bool,
+    /// Something could be heard from it a moment ago. A program can also keep a device running
+    /// without playing anything.
+    pub heard: bool,
     /// Its slider in the Windows volume mixer, in percent. 0 when it is muted there.
     pub volume: u32,
+}
+
+impl User {
+    /// Cords from before 0.6.2 have the name of the part.
+    fn is(&self, name: &str) -> bool {
+        self.name == name || self.part.as_deref() == Some(name)
+    }
 }
 
 /// What is played into it comes out of the recording device.
@@ -48,6 +63,9 @@ pub struct Cable {
     /// Names of the main two as other programs show them.
     pub play_name: String,
     pub record_name: String,
+    /// What Windows has those two set to, as far as it says.
+    pub play_set: Option<Setting>,
+    pub record_set: Option<Setting>,
     /// VoiceMeeter: its own settings decide what comes out.
     pub mixer: bool,
     /// Windows plays its own sounds, and those of most programs, into it.
@@ -64,6 +82,8 @@ pub struct Talker {
     pub name: String,
     /// How many times it runs. Their sound comes together.
     pub copies: usize,
+    /// If this is a helper that only runs as a part of other programs: which ones.
+    pub part_of: Vec<String>,
     /// The playback devices it plays on now.
     pub plays_on: Vec<String>,
     /// Its lowest slider in the Windows volume mixer, in percent. It counts here too, unlike the
@@ -80,6 +100,9 @@ pub struct Cables {
     pub programs: Vec<Talker>,
     /// This Windows cannot take the sound of one program.
     pub no_program_sound: bool,
+    /// What Windows has the devices set to, by name. Without those it does not say.
+    pub play_sets: BTreeMap<String, Setting>,
+    pub record_sets: BTreeMap<String, Setting>,
 }
 
 /// Drivers known to be virtual cables. Sharing a device is not enough: a headset does that too.
@@ -154,6 +177,8 @@ pub fn pair(playbacks: &[End], captures: &[End]) -> Vec<Cable> {
             record: r.name.clone(),
             play_name: play[0].1.windows.clone(),
             record_name: r.windows.clone(),
+            play_set: None,
+            record_set: None,
             mixer: driver(&r.windows).starts_with("vb-audio voicemeeter"),
             is_default: false,
             listeners: vec![],
@@ -176,6 +201,9 @@ pub enum Problem {
     Itself(String),
     /// The sound of this program reaches the same place through the cable and directly.
     Double(String),
+    /// Windows has the two ends set to different rates: where programs play, and where they listen.
+    /// Programs for digital modes can then hear everything and decode nothing.
+    Unequal(u32, u32),
     /// Several cords lead into it.
     Mixed(Vec<Source>),
 }
@@ -194,6 +222,11 @@ impl Cable {
         }
     }
 
+    /// The recording device itself, so not the sound on its playback end.
+    pub fn is_main_out(&self, s: &Source) -> bool {
+        self.is_out(s) && !matches!(s, Source::Loopback(_))
+    }
+
     /// The cords that lead into it, and those that come out of it.
     pub fn cords<'a>(&self, patches: &'a [Patch]) -> (Vec<&'a Patch>, Vec<&'a Patch>) {
         let into = patches.iter().filter(|p| self.is_in(&p.to)).collect();
@@ -205,6 +238,7 @@ impl Cable {
         a.is_empty() && b.is_empty() && self.listeners.is_empty() && self.players.is_empty()
     }
 
+    /// The worst first: what is plugged in wrong, then what is set wrong, then what may be meant so.
     pub fn problems(&self, patches: &[Patch]) -> Vec<Problem> {
         let (into, out) = self.cords(patches);
         let mut found = vec![];
@@ -218,12 +252,20 @@ impl Cable {
         }
         // What comes out of a mixer need not be what went in.
         let listens = |n: &str| !self.mixer && self.listeners.iter().any(|u| u.name == n);
-        let direct = into.iter().filter_map(|p| p.from.program());
-        let itself: BTreeSet<&str> = self.players.iter().map(|u| u.name.as_str()).chain(direct).filter(|n| listens(n)).collect();
+        let whole = |n: &'_ str| self.listeners.iter().find(|u| u.is(n)).map(|u| u.name.as_str());
+        let direct = into.iter().filter_map(|p| whole(p.from.program()?));
+        // Many programs keep both ends open and play nothing.
+        let players = self.players.iter().filter(|u| u.heard).map(|u| u.name.as_str());
+        let itself: BTreeSet<&str> = players.chain(direct).filter(|n| listens(n)).collect();
         found.extend(itself.into_iter().map(|n| Problem::Itself(n.into())));
-        let both = |n: &str| patches.iter().any(|p| p.from.program() == Some(n) && out.iter().any(|o| o.to == p.to));
-        let double: BTreeSet<&str> = self.players.iter().map(|u| u.name.as_str()).filter(|n| both(n)).collect();
+        let both = |u: &&User| patches.iter().any(|p| p.from.program().is_some_and(|n| u.is(n)) && out.iter().any(|o| o.to == p.to));
+        let double: BTreeSet<&str> = self.players.iter().filter(both).map(|u| u.name.as_str()).collect();
         found.extend(double.into_iter().map(|n| Problem::Double(n.into())));
+        if let (Some(a), Some(b)) = (self.play_set, self.record_set)
+            && a.rate != b.rate
+        {
+            found.push(Problem::Unequal(a.rate, b.rate));
+        }
         if into.len() > 1 {
             found.push(Problem::Mixed(into.iter().map(|p| p.from.clone()).collect()));
         }
@@ -239,6 +281,59 @@ impl Cables {
     pub fn out_of(&self, s: &Source) -> Option<&Cable> {
         self.list.iter().find(|c| c.is_out(s))
     }
+
+    /// What Windows has the device of a source set to. The sound of a program has none.
+    pub fn setting_in(&self, s: &Source) -> Option<Setting> {
+        match s {
+            Source::Capture(n) | Source::Left(n) | Source::Right(n) => self.record_sets.get(n).copied(),
+            Source::Loopback(n) => self.play_sets.get(n).copied(),
+            Source::Tone | Source::Line(..) => None,
+        }
+    }
+
+    pub fn setting_out(&self, d: &Dest) -> Option<Setting> {
+        match d {
+            Dest::Playback(n) => self.play_sets.get(n).copied(),
+            _ => None,
+        }
+    }
+
+    /// Fills in what the two maps say.
+    fn tell_settings(&mut self) {
+        for c in &mut self.list {
+            c.play_set = self.play_sets.get(&c.play[0]).copied();
+            c.record_set = self.record_sets.get(&c.record).copied();
+        }
+    }
+}
+
+/// Reads a WAVEFORMATEX or WAVEFORMATEXTENSIBLE.
+fn setting_from(b: &[u8]) -> Option<Setting> {
+    let short = |at: usize| Some(u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?));
+    let rate = u32::from_le_bytes(b.get(4..8)?.try_into().ok()?);
+    // 24 bits often travel in 32. Windows shows the number that counts.
+    let valid = if short(0)? == 0xFFFE { short(18).filter(|v| *v > 0) } else { None };
+    Some(Setting { rate, bits: valid.or(short(14))?, channels: short(2)? }).filter(Setting::is_likely)
+}
+
+/// What the page of a device in the Windows sound settings shows. If Windows keeps that to itself, at
+/// least the rate and the channels it mixes at.
+fn setting_of(d: &IMMDevice) -> Option<Setting> {
+    let shown = || unsafe {
+        let v = d.OpenPropertyStore(STGM_READ).ok()?.GetValue(&PKEY_AudioEngine_DeviceFormat).ok()?;
+        let v = &v.Anonymous.Anonymous;
+        if v.vt != VT_BLOB || v.Anonymous.blob.pBlobData.is_null() {
+            return None;
+        }
+        setting_from(std::slice::from_raw_parts(v.Anonymous.blob.pBlobData, v.Anonymous.blob.cbSize as usize))
+    };
+    let mixed = || unsafe {
+        let format = d.Activate::<IAudioClient>(CLSCTX_ALL, None).ok()?.GetMixFormat().ok()?;
+        let s = Setting { rate: (*format).nSamplesPerSec, bits: 0, channels: (*format).nChannels };
+        CoTaskMemFree(Some(format as _));
+        Some(s).filter(Setting::is_likely)
+    };
+    shown().or_else(mixed)
 }
 
 /// The driver instance in a device path: "{2}.\\?\root#media#0000#{...}\wave" has "root#media#0000".
@@ -261,6 +356,14 @@ fn device_behind(d: &IMMDevice) -> Option<String> {
     }
 }
 
+/// Programs that never run by themselves: they show and play web pages inside another program. An
+/// ordinary browser is not among them.
+const PARTS: [&str; 3] = ["msedgewebview2", "CefSharp.BrowserSubprocess", "QtWebEngineProcess"];
+
+fn is_part(file: &str) -> bool {
+    PARTS.iter().any(|p| p.eq_ignore_ascii_case(file))
+}
+
 /// The name of a running program. Web pages inside a program have a process of their own, which
 /// goes by the name of that program.
 fn program(pid: u32, all: &[Process]) -> Option<String> {
@@ -268,11 +371,24 @@ fn program(pid: u32, all: &[Process]) -> Option<String> {
     let mut p = find(pid)?;
     for _ in 0..5 {
         match find(p.parent) {
-            Some(up) if p.file.eq_ignore_ascii_case("msedgewebview2") => p = up,
+            Some(up) if is_part(&p.file) => p = up,
             _ => break,
         }
     }
     Some(known_as(&p.file))
+}
+
+/// The name of the process itself, if it is a part of a program with another name.
+fn part(pid: u32, all: &[Process]) -> Option<String> {
+    let own = known_as(&all.iter().find(|p| p.pid == pid)?.file);
+    (program(pid, all)? != own).then_some(own)
+}
+
+/// The programs that this helper is a part of now.
+fn part_of(name: &str, all: &[Process]) -> Vec<String> {
+    let parts = all.iter().filter(|p| is_part(&p.file) && known_as(&p.file).eq_ignore_ascii_case(name));
+    let wholes: BTreeSet<String> = parts.filter(|p| part(p.pid, all).is_some()).filter_map(|p| program(p.pid, all)).collect();
+    wholes.into_iter().collect()
 }
 
 /// Programs that people want the sound of. They are offered as soon as they run, because some
@@ -299,6 +415,9 @@ pub fn known_as(file: &str) -> String {
     known.iter().find(|(f, _)| *f == lower).map_or(file.into(), |(_, n)| n.to_string())
 }
 
+/// -80 dB. Anything softer is a program that keeps a device running.
+const SILENT: f32 = 1e-4;
+
 /// Programs that have this device open, without this one.
 fn users(d: &IMMDevice, all: &[Process]) -> windows::core::Result<Vec<User>> {
     let mut out: Vec<User> = vec![];
@@ -316,11 +435,15 @@ fn users(d: &IMMDevice, all: &[Process]) -> windows::core::Result<Vec<User>> {
             let active = state == AudioSessionStateActive;
             let volume = s.cast::<ISimpleAudioVolume>().and_then(|v| Ok(if v.GetMute()?.as_bool() { 0.0 } else { v.GetMasterVolume()? }));
             let volume = volume.map_or(100, |v| (v * 100.0).round() as u32);
+            // If Windows does not tell how loud it is, whoever has it running counts as heard.
+            let peak = s.cast::<IAudioMeterInformation>().and_then(|m| m.GetPeakValue());
+            let heard = active && peak.map_or(true, |p| p > SILENT);
             if let Some(u) = out.iter_mut().find(|u| u.pid == pid) {
                 u.active |= active;
+                u.heard |= heard;
                 u.volume = u.volume.min(volume);
             } else if let Some(name) = program(pid, all) {
-                out.push(User { name, pid, active, volume });
+                out.push(User { name, part: part(pid, all), pid, active, heard, volume });
             }
         }
     }
@@ -380,32 +503,37 @@ impl Windows {
             c.players = players.iter().filter(|(d, _)| c.play.contains(d)).flat_map(|(_, u)| u.clone()).collect();
             c.listeners = listeners.iter().filter(|(d, _)| *d == c.record).flat_map(|(_, u)| u.clone()).collect();
         }
-        let mut found = Cables { checked: true, list, programs: vec![], no_program_sound: !program::works() };
+        let sets = |v: &[Endpoint]| v.iter().filter_map(|e| Some((e.end.name.clone(), setting_of(&e.device)?))).collect();
+        let (play_sets, record_sets) = (sets(&play), sets(&record));
+        let mut found = Cables { checked: true, list, programs: vec![], no_program_sound: !program::works(), play_sets, record_sets };
+        found.tell_settings();
         if !found.no_program_sound {
             let seen = players.iter().chain(&listeners).flat_map(|(_, u)| u).map(|u| u.name.clone());
             let names = seen.chain(RADIO.map(String::from)).chain(wanted.iter().cloned());
-            found.programs = talkers(names.collect(), &players, |n| copies(n, &all, std::process::id()).len());
+            found.programs = talkers(names.collect(), &players, |n| (copies(n, &all, std::process::id()).len(), part_of(n, &all)));
         }
         Ok(found)
     }
 }
 
 /// The programs of these that run, and what they play on.
-fn talkers(names: BTreeSet<String>, players: &[(String, Vec<User>)], copies: impl Fn(&str) -> usize) -> Vec<Talker> {
-    let plays = |n: &String, u: &[User]| u.iter().any(|u| u.active && u.name == *n);
-    let talker = |n: String| Talker {
-        copies: copies(&n),
+fn talkers(names: BTreeSet<String>, players: &[(String, Vec<User>)], look: impl Fn(&str) -> (usize, Vec<String>)) -> Vec<Talker> {
+    let plays = |n: &String, u: &[User]| u.iter().any(|u| u.active && u.is(n));
+    let talker = |(n, (copies, part_of)): (String, (usize, Vec<String>))| Talker {
+        // One program has many of the same helper, which says nothing.
+        copies: if part_of.is_empty() { copies } else { copies.min(1) },
+        part_of,
         plays_on: players.iter().filter(|(_, u)| plays(&n, u)).map(|(d, _)| d.clone()).collect(),
-        volume: players.iter().flat_map(|(_, u)| u).filter(|u| u.active && u.name == n).map(|u| u.volume).min().unwrap_or(100),
+        volume: players.iter().flat_map(|(_, u)| u).filter(|u| u.active && u.is(&n)).map(|u| u.volume).min().unwrap_or(100),
         name: n,
     };
     // Windows runs services under this name, and nobody knows which.
     let known = names.into_iter().filter(|n| !is_us(n) && n != "svchost");
-    known.map(talker).filter(|t| t.copies > 0).collect()
+    known.map(|n| (n.clone(), look(&n))).map(talker).filter(|t| t.copies > 0).collect()
 }
 
 /// The stand-ins of a test.
-fn pretended(t: &TestSettings) -> Cables {
+fn pretended(t: &TestSettings, wanted: &BTreeSet<String>) -> Cables {
     let ends = |names: Vec<&String>| -> Vec<End> {
         names.iter().map(|n| End { name: n.to_string(), windows: n.to_string(), device: None }).collect()
     };
@@ -413,8 +541,12 @@ fn pretended(t: &TestSettings) -> Cables {
     let record = ends(t.pretend_inputs.iter().map(|i| &i.name).collect());
     let mut list = pair(&play, &record);
     let on = |names: &[String]| -> Vec<User> {
-        let there = t.pretend_programs.iter().filter(|(_, d)| names.contains(d));
-        there.map(|(name, _)| User { name: name.clone(), pid: 1, active: true, volume: 100 }).collect()
+        let there = t.programs().filter(|(_, _, d)| names.contains(d));
+        let user = |(name, part, _): (&str, Option<&str>, _)| {
+            let plays = !t.pretend_quiet.iter().any(|q| q == name);
+            User { name: name.into(), part: part.map(Into::into), pid: 1, active: plays, heard: plays, volume: 100 }
+        };
+        there.map(user).collect()
     };
     for c in &mut list {
         c.is_default = t.pretend_default.as_ref().is_some_and(|d| c.play.contains(d));
@@ -426,9 +558,20 @@ fn pretended(t: &TestSettings) -> Cables {
     let twice = |n: &str| t.pretend_programs.iter().any(|a| a.0 == n && t.pretend_programs.iter().filter(|b| *b == a).count() > 1);
     let programs = match t.no_program_sound {
         true => vec![],
-        false => talkers(t.pretend_programs.iter().map(|(n, _)| n.clone()).collect(), &players, |n| 1 + twice(n) as usize),
+        false => {
+            let corded = wanted.iter().filter(|w| t.programs().any(|(_, part, _)| part == Some(w)));
+            let names = t.programs().map(|(n, ..)| n.to_string()).chain(corded.cloned()).collect();
+            let part_of = |n: &str| -> Vec<String> {
+                t.programs().filter(|(_, part, _)| *part == Some(n)).map(|(whole, ..)| whole.to_string()).collect()
+            };
+            talkers(names, &players, |n| (1 + twice(n) as usize, part_of(n)))
+        }
     };
-    Cables { checked: true, list, programs, no_program_sound: t.no_program_sound }
+    let sets = |ends: &[End]| ends.iter().filter_map(|e| Some((e.name.clone(), *t.pretend_settings.get(&e.name)?))).collect();
+    let (play_sets, record_sets) = (sets(&play), sets(&record));
+    let mut found = Cables { checked: true, list, programs, no_program_sound: t.no_program_sound, play_sets, record_sets };
+    found.tell_settings();
+    found
 }
 
 /// A program like WSJT-X closes its output between transmissions. While it keeps running it is
@@ -436,7 +579,31 @@ fn pretended(t: &TestSettings) -> Cables {
 fn remember(before: &[User], now: &mut Vec<User>, running: impl Fn(u32) -> Option<String>) {
     for u in before {
         if !now.iter().any(|n| n.pid == u.pid) && running(u.pid).as_ref() == Some(&u.name) {
-            now.push(User { active: false, ..u.clone() });
+            now.push(User { active: false, heard: false, ..u.clone() });
+        }
+    }
+}
+
+/// How long a program that was heard still counts as playing. Longer than the pause of WSJT-X between
+/// two transmissions, so that a warning does not come and go.
+const JUST_NOW: Duration = Duration::from_secs(20);
+
+/// When each program was last heard on a cable, by the cable and the process.
+#[derive(Default)]
+struct Ears(BTreeMap<(String, u32), Instant>);
+
+impl Ears {
+    fn listen(&mut self, list: &mut [Cable], now: Instant) {
+        self.0.retain(|_, at| now.saturating_duration_since(*at) < JUST_NOW);
+        for c in list {
+            for u in &mut c.players {
+                let key = (c.record.clone(), u.pid);
+                if u.heard {
+                    self.0.insert(key, now);
+                } else {
+                    u.heard = self.0.contains_key(&key);
+                }
+            }
         }
     }
 }
@@ -444,10 +611,11 @@ fn remember(before: &[User], now: &mut Vec<User>, running: impl Fn(u32) -> Optio
 /// Keeps `board.cables` up to date.
 pub fn watch(board: &Arc<Board>) {
     let windows = Windows::new();
+    let mut ears = Ears::default();
     while !board.stopping() {
         let pretend = board.config().test.clone().filter(|t| t.pretending());
         let found = match (&pretend, &windows) {
-            (Some(t), _) => Some(pretended(t)),
+            (Some(t), _) => Some(pretended(t, &board.config().programs())),
             (None, Ok(w)) => w.look(&board.config().programs()).ok(),
             (None, Err(_)) => None,
         };
@@ -460,6 +628,7 @@ pub fn watch(board: &Arc<Board>) {
                     remember(&o.players, &mut c.players, |pid| program(pid, &all));
                 }
             }
+            ears.listen(&mut new.list, Instant::now());
             if *old != new {
                 *old = new;
                 drop(old);
@@ -486,11 +655,16 @@ pub fn list() -> Result<()> {
             if let Some(d) = &e.end.device {
                 println!("      device behind it: {d}");
             }
+            println!("      Windows setting: {}", setting_of(&e.device).map_or("Windows does not say".into(), |s| s.to_string()));
             match users(&e.device, &all) {
                 Ok(u) if u.is_empty() => println!("      open in: no other program"),
                 Ok(u) => {
                     for u in u {
-                        println!("      open in: {} (process {}), {}", u.name, u.pid, if u.active { "running" } else { "silent" });
+                        println!("      open in: {} (process {}), {}", u.name, u.pid, match (u.active, u.heard) {
+                            (true, true) => "running",
+                            (true, false) => "running, nothing heard",
+                            _ => "silent",
+                        });
                     }
                 }
                 Err(e) => println!("      open in: Windows does not say ({e})"),
@@ -522,7 +696,7 @@ mod tests {
     use crate::app::config::program_input;
 
     fn user(name: &str, active: bool, volume: u32) -> User {
-        User { name: name.into(), pid: 7, active, volume }
+        User { name: name.into(), part: None, pid: 7, active, heard: active, volume }
     }
 
     #[test]
@@ -532,7 +706,7 @@ mod tests {
             ("Monitor".to_string(), vec![user("WSJT-X", true, 100)]),
         ];
         let names = ["WSJT-X", "Fldigi", "JTDX", "ShackPatch", "svchost"].map(String::from).into();
-        let found = talkers(names, &players, |n| if n == "JTDX" { 0 } else { 1 });
+        let found = talkers(names, &players, |n| (if n == "JTDX" { 0 } else { 1 }, vec![]));
         let told: Vec<_> = found.iter().map(|t| (t.name.as_str(), t.plays_on.len(), t.volume)).collect();
         assert_eq!(told, [("Fldigi", 0, 100), ("WSJT-X", 2, 40)]);
     }
@@ -546,8 +720,15 @@ mod tests {
         // Listening through the cable and talking without one is how it should be.
         assert_eq!(c.problems(&[from(Source::Tone, IN), from(wsjtx(), "Radio")]), []);
         assert_eq!(c.problems(&[from(wsjtx(), IN)]), [Problem::Itself("WSJT-X".into())]);
-        c.players = vec![user("WSJT-X", false, 100)];
+        c.players = vec![user("WSJT-X", true, 100)];
         assert_eq!(c.problems(&[]), [Problem::Itself("WSJT-X".into())]);
+        // It only has the other end open: closed for now, or running without a sound.
+        c.players = vec![user("WSJT-X", false, 100)];
+        assert_eq!(c.problems(&[]), []);
+        c.players = vec![User { heard: false, ..user("WSJT-X", true, 100) }];
+        assert_eq!(c.problems(&[]), []);
+        // With a cord of ShackPatch it still counts.
+        assert_eq!(c.problems(&[from(wsjtx(), IN)]), [Problem::Itself("WSJT-X".into())]);
         c.listeners.clear();
         let twice = [from(wsjtx(), "Radio"), from(Source::Capture(OUT.into()), "Radio")];
         assert_eq!(c.problems(&twice), [Problem::Double("WSJT-X".into())]);
@@ -559,6 +740,97 @@ mod tests {
         let p = |pid, parent, file: &str| Process { pid, parent, file: file.into() };
         let all = [p(1, 0, "wsjtx"), p(2, 1, "msedgewebview2"), p(3, 2, "msedgewebview2"), p(4, 0, "msedge")];
         assert_eq!([1, 3, 4, 9].map(|n| program(n, &all)), [Some("WSJT-X"), Some("WSJT-X"), Some("Microsoft Edge"), None].map(|n| n.map(String::from)));
+    }
+
+    #[test]
+    fn a_built_in_browser_goes_by_its_program_and_old_cords_keep_their_sound() {
+        let p = |pid, parent, file: &str| Process { pid, parent, file: file.into() };
+        const CEF: &str = "CefSharp.BrowserSubprocess";
+        let all = [
+            p(1, 0, "explorer"),
+            p(10, 1, "WebReceiver"),
+            p(11, 10, CEF),
+            p(12, 10, CEF),
+            p(20, 1, "OtherApp"),
+            p(21, 20, CEF),
+            p(30, 1, "chrome"),
+            p(31, 30, "chrome"),
+            p(40, 99, CEF),
+        ];
+        assert_eq!([11, 21, 31, 40].map(|n| program(n, &all).unwrap()), ["WebReceiver", "OtherApp", "Google Chrome", CEF]);
+        assert_eq!([10, 11, 31, 40].map(|n| part(n, &all)), [None, Some(CEF.to_string()), None, None]);
+        // The new name is one process tree, without the browser of another program.
+        assert_eq!(copies("WebReceiver", &all, 77), [10]);
+        // A cord from before keeps taking the very processes it took.
+        assert_eq!(copies(CEF, &all, 77), [11, 12, 21, 40]);
+        assert_eq!(part_of(CEF, &all), ["OtherApp", "WebReceiver"]);
+        assert!(part_of("WebReceiver", &all).is_empty() && part_of("Google Chrome", &all).is_empty());
+
+        let web = User { part: Some(CEF.into()), ..user("WebReceiver", true, 60) };
+        let players = [("Speakers".to_string(), vec![web.clone()])];
+        let names = ["WebReceiver", CEF].map(String::from).into();
+        let found = talkers(names, &players, |n| (copies(n, &all, 77).len(), part_of(n, &all)));
+        let told: Vec<_> = found.iter().map(|t| (t.name.as_str(), t.copies, t.plays_on.len(), t.volume, t.part_of.len())).collect();
+        assert_eq!(told, [(CEF, 1, 1, 60, 2), ("WebReceiver", 1, 1, 60, 0)]);
+
+        // The warnings know the old name too.
+        let old = || Source::Capture(program_input(CEF));
+        let mut c = cable();
+        c.players = vec![web.clone()];
+        let twice = [cord(old(), Dest::Silent), cord(Source::Capture(OUT.into()), Dest::Silent)];
+        assert_eq!(c.problems(&twice), [Problem::Double("WebReceiver".into())]);
+        (c.players, c.listeners) = (vec![], vec![web]);
+        assert_eq!(c.problems(&[cord(old(), Dest::Playback(IN.into()))]), [Problem::Itself("WebReceiver".into())]);
+    }
+
+    #[test]
+    fn a_program_counts_as_playing_through_its_pauses() {
+        let start = Instant::now();
+        let mut ears = Ears::default();
+        let mut heard = |heard, after| {
+            let mut c = cable();
+            c.players = vec![User { heard, ..user("WSJT-X", true, 100) }];
+            ears.listen(std::slice::from_mut(&mut c), start + Duration::from_secs(after));
+            c.players[0].heard
+        };
+        assert_eq!([(false, 0), (true, 2), (false, 19), (false, 23), (false, 25)].map(|(h, t)| heard(h, t)), [false, true, true, false, false]);
+    }
+
+    #[test]
+    fn the_windows_setting_is_read_like_windows_shows_it() {
+        // 24 bits in 32, 44100 Hz, stereo, as WAVEFORMATEXTENSIBLE.
+        let mut b = vec![0xFE, 0xFF, 2, 0, 0x44, 0xAC, 0, 0, 0x20, 0x62, 5, 0, 8, 0, 32, 0, 22, 0, 24, 0, 3, 0, 0, 0];
+        b.extend([0; 16]);
+        let is = |rate, bits, channels| Some(Setting { rate, bits, channels });
+        assert_eq!(setting_from(&b), is(44_100, 24, 2));
+        // The short form, 16 bits, 48000 Hz, mono.
+        assert_eq!(setting_from(&[1, 0, 1, 0, 0x80, 0xBB, 0, 0, 0, 0x77, 1, 0, 2, 0, 16, 0, 0, 0]), is(48_000, 16, 1));
+        for junk in [&b[..13], &[], &[0; 40]] {
+            assert_eq!(setting_from(junk), None);
+        }
+    }
+
+    #[test]
+    fn a_cable_with_two_different_ends_gives_a_warning() {
+        let with = |play, record| {
+            let set = |rate: u32| (rate > 0).then_some(Setting { rate, bits: 16, channels: 2 });
+            Cable { play_set: set(play), record_set: set(record), ..cable() }
+        };
+        // The same is fine whatever it is, and what Windows does not tell is no reason to warn.
+        for (play, record) in [(48_000, 48_000), (44_100, 44_100), (96_000, 96_000), (0, 0), (0, 44_100), (44_100, 0)] {
+            assert_eq!(with(play, record).problems(&[]), []);
+        }
+        for (play, record) in [(48_000, 44_100), (96_000, 48_000), (44_100, 192_000)] {
+            assert_eq!(with(play, record).problems(&[]), [Problem::Unequal(play, record)]);
+        }
+        // Bits and channels are for Windows to sort out.
+        let other = Setting { rate: 48_000, bits: 24, channels: 8 };
+        assert_eq!(Cable { play_set: Some(other), ..with(0, 48_000) }.problems(&[]), []);
+        // What is plugged in wrong comes first, what may be meant so last.
+        let c = Cable { is_default: true, ..with(48_000, 44_100) };
+        let into = |s| cord(s, Dest::Playback(IN.into()));
+        let found = c.problems(&[into(Source::Tone), into(Source::Capture("Mic".into()))]);
+        assert!(matches!(found[..], [Problem::Default, Problem::Unequal(..), Problem::Mixed(_)]), "{found:?}");
     }
 
     fn ends(list: &[(&str, &str)]) -> Vec<End> {
@@ -699,7 +971,7 @@ mod tests {
 
     #[test]
     fn a_silent_program_is_remembered_while_it_runs() {
-        let u = |pid, active| User { name: "WSJT-X".into(), pid, active, volume: 100 };
+        let u = |pid, active| User { pid, ..user("WSJT-X", active, 100) };
         let mut now = vec![];
         remember(&[u(5, true)], &mut now, |_| Some("WSJT-X".into()));
         assert_eq!(now, [u(5, false)]);

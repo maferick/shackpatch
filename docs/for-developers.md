@@ -104,13 +104,13 @@ linker (260 characters). Move the project or set `CARGO_TARGET_DIR` to a short p
 2. If a crate was added or updated, run `python tools/notices.py`. It writes
    `THIRD-PARTY-NOTICES.md` again, and stops at a licence that is not on its list. A test fails if you
    forget.
-3. Commit, and push a tag with the same version: `git tag v0.6.1`, `git push origin v0.6.1`.
+3. Commit, and push a tag with the same version: `git tag v0.6.2`, `git push origin v0.6.2`.
 4. The workflow `release.yml` tests, builds, and makes a **draft** release. Download its
    `shackpatch.exe` and try it. Write what is new.
 5. Publish the draft, **not** as a pre-release, and leave **Set as the latest release** on. From then
    on running copies find it. They ignore drafts and pre-releases.
 
-A tag must look like `v0.6.1` and the program must be called `shackpatch.exe`, or updating does not
+A tag must look like `v0.6.2` and the program must be called `shackpatch.exe`, or updating does not
 work. If you ever change the network format, raise the version in `wire.rs`, and keep the beacon as it
 is, so that both sides can say who is older.
 
@@ -141,6 +141,9 @@ arrives:
     set SHACKPATCH_EXE=C:\path\to\shackpatch.exe
     cargo test --release real_program -- --ignored --nocapture
 
+`built_in_browser_for_real` does the same for a cord from before 0.6.2 whose source was the built-in browser of
+a program.
+
 For the window: `--config <file>` uses another settings file, so two can run on one PC (give them
 different ports). A second start with the same file shows the window of the first. `--in-tray` starts without the
 window; **Start with Windows** uses it. `--listen-on 127.0.0.1` keeps it off the network whatever the settings say.
@@ -165,6 +168,8 @@ these are ignored without `--test`.
 
 With stand-ins no real device is opened. `pretend_programs` are programs that have a device open (an empty name: the
 program runs without sound; twice the same: it runs twice), `no_program_sound` acts like an old Windows,
+`pretend_quiet` names those that have a device open but play nothing, and `"Web Radio>Helper"` is a helper that belongs to
+Web Radio. `pretend_settings` says what Windows has a device set to, as `{ "rate": 48000, "bits": 24, "channels": 2 }`.
 `pretend_default` is Windows' default output. `in_front` (true or false) sets how lively the lamps are. The buttons that open a web page or Windows' settings
 only print what they would open. `record_to` saves what reaches each output. With `--test`,
 `--script <file>` operates the window with simulated clicks; the steps are listed in

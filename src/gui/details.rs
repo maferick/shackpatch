@@ -3,6 +3,8 @@
 use eframe::egui::{self, Align, Align2, Id, Layout, Pos2, RectAlign, Rect, RichText, Sense, Stroke, TextEdit, Ui, vec2};
 use egui_phosphor::regular as icon;
 
+use shackpatch::control::Setting;
+
 use super::rows::Mood;
 use super::theme::*;
 use super::{Snapshot, Window};
@@ -26,6 +28,12 @@ pub enum Naming {
 pub fn small(ui: &mut Ui, text: impl Into<String>) {
     let c = pal(ui.ctx()).muted;
     ui.add(egui::Label::new(RichText::new(text).font(body(13.0)).color(c)).wrap());
+}
+
+fn setting_line(ui: &mut Ui, set: Option<Setting>) {
+    if let Some(set) = set {
+        small(ui, format!("Windows setting: {set}"));
+    }
 }
 
 fn head(ui: &mut Ui, text: impl Into<String>) {
@@ -123,6 +131,10 @@ impl Window {
             None => format!("Windows calls it {windows}"),
         };
         self.name_field(ui, &key, what, &usual);
+        if !s.cables.list.iter().any(|c| c.is_main_out(x)) {
+            // A cable tells about both its ends below.
+            setting_line(ui, s.cables.setting_in(x));
+        }
         if let Some(p) = x.program() {
             self.program_details(ui, s, p);
         }
@@ -196,6 +208,9 @@ impl Window {
     fn output_details(&mut self, ui: &mut Ui, s: &Snapshot, d: &Dest) {
         let windows = d.device_name();
         self.name_field(ui, &d.key(), format!("Windows calls it {windows}"), &split_name(&windows).0);
+        if !s.cables.list.iter().any(|c| matches!(d, Dest::Playback(n) if *n == c.play[0])) {
+            setting_line(ui, s.cables.setting_out(d));
+        }
         if let Some(c) = s.cables.leading_to(d) {
             self.cable_details(ui, s, c, true);
         }
@@ -213,6 +228,9 @@ impl Window {
         } else {
             "It then stays silent until you arm it, every time ShackPatch starts."
         });
+        if on && s.is_cable(d) {
+            ui.add(egui::Label::new("This is a virtual cable. Leave this ticked only if the program that listens to it keys your transmitter.").wrap());
+        }
         ui.separator();
         self.pin_box(ui, s, &d.key());
     }
@@ -231,6 +249,9 @@ impl Window {
             Mood::Idle => c.ink,
         };
         ui.add(egui::Label::new(RichText::new(h.text).color(color)).wrap());
+        if let Some(text) = s.told_there(&p.from) {
+            small(ui, text);
+        }
         let numbers = s.patches.get(p).map(|v| v.numbers.clone()).unwrap_or_default();
         if !numbers.is_empty() {
             let r = egui::CollapsingHeader::new("The numbers").show(ui, |ui| {

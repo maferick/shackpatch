@@ -29,7 +29,8 @@ not match what you see, [tell us](https://github.com/maferick/shackpatch/issues)
 pretend sound device that ShackPatch can play into. RADIO-PC has the real radio, so it needs none.
 
 To install the cable: unpack the whole download, run its setup program as administrator, and restart the PC.
-Then look in Windows' sound settings whether your own speakers are still the default output.
+Then look in Windows' sound settings whether your own speakers are still the default output. While you are there,
+set both sides of the cable, **CABLE Input** and **CABLE Output**, to the same setting; the WSJT-X guide recommends 48000 Hz.
 
 ## 2. Put ShackPatch on both PCs
 
@@ -176,7 +177,8 @@ Now you can answer somebody from DESK-PC.
   **Windows Firewall** in **Settings** on both.
 - **"Nothing listens yet" does not go away.** WSJT-X is set to another input. It must be **CABLE Output**, not
   CABLE Input.
-- **WSJT-X listens and the bars move, but nothing is decoded.** Check the band, the frequency and USB on the
+- **WSJT-X listens and the bars move, but nothing is decoded.** Look at the cable in ShackPatch: if its row says
+  *Its two sides are set differently*, set both the same in Windows' sound settings. Check the band, the frequency and USB on the
   radio. Then check the clock of DESK-PC: FT8 needs it right to within a second.
 - **The bars at Sound from WSJT-X stay dark while it transmits.** The program is muted in the Windows volume mixer.
   Set its slider to 100.

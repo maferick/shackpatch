@@ -92,6 +92,8 @@ struct Look<'a> {
     pin: Option<bool>,
     /// For a transmitter: armed, and whether there is a cord so that it can be armed.
     transmit: Option<(bool, bool)>,
+    /// To read when the mouse rests on the row.
+    tip: Option<String>,
 }
 
 #[derive(Default)]
@@ -212,8 +214,10 @@ impl Look<'_> {
         t.dropped = jack.drag_stopped() || whole.drag_stopped();
         jack.on_hover_cursor(CursorIcon::Grab);
         let whole = whole.on_hover_cursor(CursorIcon::PointingHand);
-        if cut {
-            whole.on_hover_text(format!("{}\n{}", self.title, self.subtitle));
+        let full = cut.then(|| format!("{}\n{}", self.title, self.subtitle));
+        let tip: Vec<String> = full.into_iter().chain(self.tip.clone()).collect();
+        if !tip.is_empty() {
+            whole.on_hover_text(tip.join("\n"));
         }
         t
     }
@@ -615,7 +619,7 @@ impl Window {
             let name = format!("src:{}", source_mark(s, &r.what));
             let now = s.levels.get(&r.what).copied().unwrap_or(-120.0);
             let level = self.level(ui, r.what.key(), if r.present { now } else { -120.0 });
-            self.source_row(ui, place(i), r, Some(level), None, &STRIP, &name, at);
+            self.source_row(ui, place(i), r, Some(level), None, &STRIP, &name, s.told_there(&r.what), at);
         }
     }
 
@@ -640,6 +644,7 @@ impl Window {
                 level: Some(level),
                 pin: None,
                 transmit: None,
+                tip: None,
             };
             let t = look.show(self, ui, &format!("out:{}/{}", dest_mark(s, to).trim_start_matches("Send "), from.label()));
             at.sent.insert(o.cord.clone(), (rect, look.jack()));
@@ -654,7 +659,7 @@ impl Window {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn source_row(&mut self, ui: &Ui, rect: Rect, r: &Row<Source>, level: Option<f32>, pin: Option<bool>, colors: &'static Palette, name: &str, at: &mut Places) {
+    fn source_row(&mut self, ui: &Ui, rect: Rect, r: &Row<Source>, level: Option<f32>, pin: Option<bool>, colors: &'static Palette, name: &str, tip: Option<String>, at: &mut Places) {
         let look = Look {
             rect,
             jack_right: true,
@@ -669,6 +674,7 @@ impl Window {
             level,
             pin,
             transmit: None,
+            tip,
         };
         let t = look.show(self, ui, name);
         at.sources.insert(r.what.clone(), (rect, look.jack()));
@@ -712,6 +718,7 @@ impl Window {
             level,
             pin,
             transmit: s.config.is_transmitter(&r.what).then_some((armed, fed && r.present)),
+            tip: None,
         };
         let t = look.show(self, ui, &format!("dst:{}", dest_mark(s, &r.what)));
         at.dests.insert(r.what.clone(), (rect, look.jack()));
@@ -770,7 +777,7 @@ impl Window {
                 w.level(ui, r.what.key(), s.levels.get(&r.what).copied().unwrap_or(-120.0))
             });
             let name = format!("src:{}", r.what.label());
-            w.source_row(ui, col.source(*y), r, level, pin.then_some(r.pinned), c, &name, at);
+            w.source_row(ui, col.source(*y), r, level, pin.then_some(r.pinned), c, &name, None, at);
             *y += ROW + GAP;
         };
         for r in &side.shown {

@@ -40,8 +40,8 @@ The same small program runs on every PC. There is nothing to install.
 
 - Two to six PCs with Windows 11, on the same home network. A network cable works better than Wi-Fi.
 - One **virtual cable**, but only if a program like WSJT-X has to hear the sound. The first VB-CABLE is
-  free. For the sound a program makes you need none. [Programs and virtual cables](docs/virtual-cables.md)
-  explains it.
+  free. For the sound a program makes you need none. Set both sides of the cable to the same setting in Windows;
+  the WSJT-X guide recommends 48000 Hz. [Programs and virtual cables](docs/virtual-cables.md) explains it.
 
 ## Start here
 

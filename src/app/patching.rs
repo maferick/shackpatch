@@ -24,7 +24,7 @@ use shackpatch::packetizer::Packetizer;
 use shackpatch::stats::PlayoutStats;
 use shackpatch::twice::Twice;
 
-use super::board::{Board, PatchView, State, Why};
+use super::board::{Board, Drops, PatchView, State, Why};
 use super::config::{Channel, Config, Dest, Patch, Source, SourceSettings, program_input, random};
 use super::devices::{Health, Kind, find_exact, names};
 use super::input::{ChannelSwitch, Input};
@@ -205,6 +205,34 @@ impl Drop for Running {
     }
 }
 
+/// Sound of one cord that kept dropping, without ten quiet seconds in between.
+struct Stretch {
+    cord: Patch,
+    first: Instant,
+    last: Instant,
+}
+
+/// What of it falls in the last ten minutes. When several cords drop at the same time, that counts once.
+fn tally(drops: &[Stretch], now: Instant) -> Drops {
+    let ago = |t: Instant| now.saturating_duration_since(t).min(HISTORY);
+    let mut spans: Vec<(Duration, Duration)> = drops.iter().map(|s| (ago(s.first), ago(s.last))).collect();
+    spans.sort_by_key(|(first, _)| std::cmp::Reverse(*first));
+    let (mut count, mut total, mut until) = (0, Duration::ZERO, None::<Duration>);
+    for (first, last) in spans {
+        // Times count back from now, so the later one is the smaller.
+        let from = match until {
+            Some(u) if first >= u => u,
+            _ => {
+                count += 1;
+                first
+            }
+        };
+        total += from.saturating_sub(last);
+        until = Some(until.map_or(last, |u| u.min(last)));
+    }
+    Drops { count, seconds: total.as_secs() / 5 * 5 }
+}
+
 impl Running {
     fn start(board: &Arc<Board>, patch: &Patch, config: &Config, inputs: &OpenInputs) -> Result<Running> {
         let (settings, buffer_ms) = (config.settings_for(&patch.from), config.buffer_ms);
@@ -297,8 +325,8 @@ impl Running {
     }
 
     /// Reads the live values. `idle` means the source is known to be silent right now.
-    /// Notes the time of each new dropout in `drops`.
-    fn view(&mut self, patch: &Patch, idle: Option<Why>, drops: &mut Vec<Instant>) -> PatchView {
+    /// Notes each stretch of dropouts in `drops`.
+    fn view(&mut self, patch: &Patch, idle: Option<Why>, drops: &mut Vec<Stretch>) -> PatchView {
         let (flow, now) = (&self.flow, Instant::now());
         let (level_db, out_db) = (flow.peak.take_db(), flow.out_peak.take_db());
         let (received, lost) = (flow.received.load(Relaxed), flow.lost.load(Relaxed));
@@ -307,8 +335,10 @@ impl Running {
             (p.underruns.load(Relaxed), p.late.load(Relaxed), p.resyncs.load(Relaxed));
         let losses = lost + under + late + resyncs + flow.unsent.load(Relaxed) + flow.capture_loss.load(Relaxed);
         if losses > self.losses && idle.is_none() && self.since.elapsed() > SETTLING {
-            if self.trouble_until.is_none_or(|t| now >= t) {
-                drops.push(now);
+            let going_on = self.trouble_until.is_some_and(|t| now < t);
+            match drops.iter_mut().rev().find(|s| going_on && s.cord == *patch) {
+                Some(s) => s.last = now,
+                None => drops.push(Stretch { cord: patch.clone(), first: now, last: now }),
             }
             self.trouble_until = Some(now + TROUBLE);
         }
@@ -374,7 +404,7 @@ fn wanted_programs(board: &Board, config: &Config) -> BTreeSet<String> {
 /// Which of these run now, as input names.
 fn there(wanted: BTreeSet<String>, config: &Config) -> Vec<String> {
     let there = match config.test.as_ref().filter(|t| t.pretending()) {
-        Some(t) => wanted.into_iter().filter(|w| t.pretend_programs.iter().any(|(p, _)| p == w)).collect(),
+        Some(t) => wanted.into_iter().filter(|w| t.programs().any(|(p, part, _)| p == w || part == Some(w))).collect(),
         None => running(wanted),
     };
     there.iter().map(|p| program_input(p)).collect()
@@ -441,7 +471,7 @@ pub fn run(board: &Arc<Board>) {
     let mut running: BTreeMap<Patch, Running> = BTreeMap::new();
     let mut failed: BTreeMap<Patch, (Instant, String)> = BTreeMap::new();
     let mut heard: BTreeMap<Dest, Instant> = BTreeMap::new();
-    let mut drops: Vec<Instant> = vec![];
+    let mut drops: Vec<Stretch> = vec![];
     let mut inputs = OpenInputs::default();
     let mut shown = 0;
     let mut scanned: Option<Instant> = None;
@@ -577,12 +607,12 @@ pub fn run(board: &Arc<Board>) {
             levels.insert(Source::Tone, v.level_db);
         }
 
-        drops.retain(|t| t.elapsed() < HISTORY);
+        drops.retain(|s| s.last.elapsed() < HISTORY);
         {
             let mut seen = board.seen.lock().unwrap();
             seen.patches = views;
             seen.levels = levels;
-            seen.drops = drops.len();
+            seen.drops = tally(&drops, Instant::now());
             seen.mono.extend(inputs.mono().cloned());
         }
         let look = visible(board);
@@ -599,5 +629,34 @@ pub fn run(board: &Arc<Board>) {
     }
     for (p, r) in running {
         r.stop(board, &p);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_bad_stretch_is_not_a_click() {
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        let of = |cord: &str, first, last| Stretch {
+            cord: Patch { from: Source::Capture(cord.into()), to: Dest::Silent },
+            first: at(first),
+            last: at(last),
+        };
+        let told = |drops: &[Stretch], now| {
+            let d = tally(drops, at(now));
+            (d.count, d.seconds)
+        };
+        assert_eq!(told(&[], 5), (0, 0));
+        assert_eq!(told(&[of("a", 5, 5)], 9), (1, 0));
+        assert_eq!(told(&[of("a", 5, 187)], 190), (1, 180));
+        assert_eq!(told(&[of("a", 5, 6), of("a", 50, 110)], 190), (2, 60));
+        // Two cords at the same time, and one within the other.
+        assert_eq!(told(&[of("a", 5, 65), of("b", 35, 95), of("c", 40, 41)], 190), (1, 90));
+        assert_eq!(told(&[of("b", 7, 7), of("a", 7, 7)], 9), (1, 0));
+        // Only what is in the last ten minutes.
+        assert_eq!(told(&[of("a", 100, 800)], 1000), (1, 400));
     }
 }

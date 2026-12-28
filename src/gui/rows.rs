@@ -3,13 +3,14 @@
 use std::collections::BTreeSet;
 
 use egui_phosphor::regular as icon;
+use shackpatch::control::Setting;
 use shackpatch::link::Status;
 use shackpatch::shared::knows_boards;
 use shackpatch::wire::Age;
 
 use super::Snapshot;
 use super::cables::listed;
-use crate::app::board::{PcView, State, Why};
+use crate::app::board::{Drops, PcView, State, Why};
 use crate::app::cables::is_cable_driver;
 use crate::app::config::{Dest, Patch, Source, program_in, program_input, split_name};
 
@@ -97,6 +98,24 @@ fn two_lines(alias: Option<String>, windows: &str, side: &str) -> (String, Strin
     (title, sub)
 }
 
+/// How much sound went missing: what goes before "in the last 10 minutes", and what after.
+fn dropped(d: Drops) -> (String, String) {
+    let long = match d.seconds {
+        s if s < 60 => format!("{s} seconds"),
+        s if s < 90 => "1 minute".into(),
+        s => format!("{} minutes", (s + 30) / 60),
+    };
+    let plain = String::from(".");
+    match d.count {
+        0 => ("Nothing dropped".into(), plain),
+        // A click, or a few close together.
+        1 if d.seconds < 10 => ("Sound dropped once".into(), plain),
+        1 => (format!("Sound kept dropping for {long}"), plain),
+        n if d.seconds < 10 => (format!("Sound dropped {n} times"), plain),
+        n => (format!("Sound dropped {n} times"), format!(", for {long} in all.")),
+    }
+}
+
 impl Snapshot {
     pub fn has_cord(&self, s: &Source) -> bool {
         self.config.patches().iter().any(|p| p.from == *s)
@@ -104,6 +123,22 @@ impl Snapshot {
 
     pub fn fed(&self, d: &Dest) -> bool {
         self.config.patches().iter().any(|p| p.to == *d)
+    }
+
+    /// What Windows has the source of a line set to on the PC that sends it.
+    pub fn setting_there(&self, s: &Source) -> Option<Setting> {
+        let Source::Line(pc, label) = s else { return None };
+        self.link.members.iter().find(|m| m.id == *pc)?.lines.iter().find(|l| l.label == *label)?.setting
+    }
+
+    pub fn told_there(&self, s: &Source) -> Option<String> {
+        let (Source::Line(pc, _), Some(set)) = (s, self.setting_there(s)) else { return None };
+        Some(format!("At {}: {set}", self.pc_name(pc)))
+    }
+
+    /// Whether an output leads into a virtual cable.
+    pub fn is_cable(&self, d: &Dest) -> bool {
+        self.cables.leading_to(d).is_some() || matches!(d, Dest::Playback(n) if is_cable_driver(n))
     }
 
     /// The cable check knows for certain; the name helps when the cable is not there now.
@@ -244,7 +279,7 @@ impl Snapshot {
                 let present = self.playbacks.contains(n);
                 let (title, subtitle) = two_lines(set.alias, n, "");
                 let subtitle = if present { subtitle } else { "Unplugged".into() };
-                let tag = (self.cables.leading_to(&what).is_some() || is_cable_driver(n)).then_some(Tag::Cable);
+                let tag = self.is_cable(&what).then_some(Tag::Cable);
                 let icon = match tag {
                     _ if set.transmit => icon::BROADCAST,
                     Some(_) => icon::PLUGS,
@@ -366,6 +401,14 @@ impl Snapshot {
         let pc = || p.pc().map_or(String::new(), |id| self.pc_name(id));
         let held = self.config.is_transmitter(&p.to) && !self.armed.contains(&p.to);
         match &v.state {
+            State::Live if held && self.is_cable(&p.to) => Health::idle(
+                "safe",
+                &format!(
+                    "Held back: {} is marked as a transmitter, and it is safe. Arm it to let sound through. If it is not the way \
+                     to your transmitter, click its row.",
+                    self.dest_name(&p.to)
+                ),
+            ),
             State::Live if held => Health::idle("safe", "Held back: the transmitter is safe. Arm it to let sound through."),
             State::Live if v.trouble => Health { short: "choppy", text: "Choppy: some of the sound is getting lost.".into(), mood: Mood::Bad },
             State::Live => Health { short: "", text: "Working".into(), mood: Mood::Good },
@@ -418,11 +461,7 @@ impl Snapshot {
             text += &format!(" {} held back by a safe transmitter.", is("safe"));
         }
         let since = if self.minutes_up >= 10 { "in the last 10 minutes" } else { "since the start" };
-        text += &match self.drops {
-            0 => format!(" Nothing dropped {since}."),
-            1 => format!(" Sound dropped once {since}."),
-            n => format!(" Sound dropped {n} times {since}."),
-        };
+        text += &format!(" {} {since}{}", dropped(self.drops).0, dropped(self.drops).1);
         (text, mood)
     }
 
@@ -489,6 +528,20 @@ impl Health {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_click_reads_small_and_a_long_stretch_does_not() {
+        let say = |count, seconds| {
+            let (before, after) = dropped(Drops { count, seconds });
+            format!("{before} in the last 10 minutes{after}")
+        };
+        assert_eq!(say(0, 0), "Nothing dropped in the last 10 minutes.");
+        assert_eq!(say(1, 5), "Sound dropped once in the last 10 minutes.");
+        assert_eq!(say(1, 40), "Sound kept dropping for 40 seconds in the last 10 minutes.");
+        assert_eq!(say(1, 180), "Sound kept dropping for 3 minutes in the last 10 minutes.");
+        assert_eq!(say(3, 0), "Sound dropped 3 times in the last 10 minutes.");
+        assert_eq!(say(3, 65), "Sound dropped 3 times in the last 10 minutes, for 1 minute in all.");
+    }
 
     #[test]
     fn names_take_two_lines() {

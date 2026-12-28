@@ -132,6 +132,11 @@ it cannot, download the new `shackpatch.exe` yourself and put it over the old on
 - **Sound drops out** on Wi-Fi: check that the PC that sends it has **Send everything twice** on. Then raise
   the buffer, or use a network cable. If it happens when the PC is
   very busy, close other programs.
+- **"Sound dropped once"** is a click. **"Sound kept dropping for 3 minutes"** is a long bad stretch, so look for the
+  cause.
+- **Nothing comes out of a virtual cable, and it says "Transmit, safe"**: it is marked as a transmitter. If the
+  program that listens to it does not key your transmitter, pull its cord, click its row, and untick **This goes to
+  the transmitter**.
 - **"... is safe again: ... has gone"**: that PC was silent for ten seconds, or was closed, and had a cord to
   the transmitter. Arm it again when you are ready. After sleep of this PC the transmitter is safe too.
 - **"... just became safe by itself"**: that happened right before your click on **Transmit**. Look why, and

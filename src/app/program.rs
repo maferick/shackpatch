@@ -464,6 +464,103 @@ mod tests {
         println!("recorded in {}", dir.display());
     }
 
+    /// Settings as 0.6.1 saved them, with a cord from the built-in browser of a program and one on the
+    /// other PC from the line that it is. Nothing is plugged in again. Real processes, real sound.
+    #[test]
+    #[ignore = "plays into VB-CABLE; docs/for-developers.md says how to run it"]
+    fn an_old_cord_from_a_built_in_browser_for_real() {
+        use crate::app::board::{Board, State};
+        use crate::app::config::{Config, Dest, Source, computer_name, program_input};
+        use shackpatch::link::Status;
+        use std::process::{Child, Command, Stdio};
+        use std::thread::sleep;
+
+        const CEF: &str = "CefSharp.BrowserSubprocess";
+        let exe = std::env::var("SHACKPATCH_EXE").expect("SHACKPATCH_EXE is the program to play with");
+        let dir = std::env::temp_dir().join(format!("shackpatch-real-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = |name: &str| dir.join(format!("{name}.exe"));
+        let shell = std::env::var("ComSpec").unwrap();
+        for (from, name) in [(&exe, CEF), (&exe, "tones"), (&shell, "WebReceiver"), (&shell, "OtherApp")] {
+            std::fs::copy(from, path(name)).unwrap();
+        }
+        let quiet = |c: &mut Command| c.stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        // A program that starts the helper, which is the one that plays.
+        let play = |program: &str, port: u16, hz: u32| -> [Child; 2] {
+            let at = format!("127.0.0.1:{port}");
+            let host = quiet(Command::new(path(program)).args(["/d", "/c"]).arg(path(CEF)).args(["recv", "--listen", &at, "--sink", "CABLE Input"]));
+            sleep(Duration::from_millis(700));
+            [host, quiet(Command::new(path("tones")).args(["send", "--to", &at, "--source", &format!("tone:{hz}")]))]
+        };
+        let end = |p: [Child; 2]| {
+            for mut c in p {
+                let _ = quiet(Command::new("taskkill").args(["/t", "/f", "/pid", &c.id().to_string()])).wait();
+                let _ = c.wait();
+            }
+        };
+        let id = |c: &str| format!("{}-{}", c.repeat(16), computer_name());
+        let pc = |c: &str, port: u16, from: String, to: String| {
+            std::fs::create_dir_all(dir.join(c)).unwrap();
+            let record = serde_json::to_string(&dir.join(c)).unwrap();
+            let text = format!(
+                r#"{{"name":"{c}","id":"{}","pcs":{{}},"port":{port},"buffer_ms":40,"look":"windows","keep_running":true,"told_tray":false,"chosen":true,
+                "boards":[{{"name":"Default","patches":[{{"from":{from},"to":{to}}}]}}],"board":0,"send_twice":true,"sources":{{}},
+                "devices":{{"in:Sound from {CEF} (one program)":{{"color":2}}}},"updates":{{"check":true}},
+                "test":{{"silent_destination":true,"code":"482913","record_to":{record}}}}}"#,
+                c.repeat(16)
+            );
+            let file = dir.join(format!("{c}.json"));
+            std::fs::write(&file, text).unwrap();
+            let (config, note) = Config::load(&file, None, true);
+            assert_eq!(note, None);
+            Board::start(file, config, std::net::Ipv4Addr::LOCALHOST.into(), None)
+        };
+        let from_a = format!(r#"{{"kind":"capture","name":"Sound from {CEF} (one program)"}}"#);
+        let from_b = format!(r#"{{"kind":"line","name":"Sound from {CEF}","pc":{}}}"#, serde_json::to_string(&id("a")).unwrap());
+        let to_b = format!(r#"{{"kind":"peer","pc":{}}}"#, serde_json::to_string(&id("b")).unwrap());
+        let (a, a_threads) = pc("a", 47180, from_a, to_b);
+        let (b, b_threads) = pc("b", 47181, from_b, r#"{"kind":"silent"}"#.into());
+        a.start_station("TEST").unwrap();
+        a.add_pc().unwrap();
+        *b.look_at.lock().unwrap() = Some(([127, 0, 0, 1], 47180).into());
+        let until = |what: &str, yes: &dyn Fn() -> bool| {
+            let from = Instant::now();
+            while !yes() {
+                assert!(from.elapsed() < Duration::from_secs(20), "waited too long: {what}");
+                sleep(Duration::from_millis(50));
+            }
+            println!("{what}: after {:.1} s", from.elapsed().as_secs_f64());
+        };
+        until("b sees a", &|| b.link_view().found.iter().any(|f| f.adding));
+        let found = b.link_view().found[0].clone();
+        b.join(&found, "482913");
+        until("both linked", &|| [&a, &b].iter().all(|x| x.link_view().members.first().is_some_and(|m| m.status == Status::Linked)));
+        let level = |x: &Board| x.seen.lock().unwrap().patches.iter().find(|(p, _)| p.to == Dest::Silent).map(|(_, v)| (v.state.clone(), v.out_db));
+
+        let first = play("WebReceiver", 47190, 700);
+        until("the old cord carries sound to b", &|| level(&b).is_some_and(|(s, db)| s == State::Live && db > -20.0));
+        // A new cord goes by the name of the program, and leaves out the browser of another one.
+        let told = || a.cables.lock().unwrap().programs.clone();
+        until("the program is on the list", &|| told().iter().any(|t| t.name == "WebReceiver"));
+        a.patch(Source::Capture(program_input("WebReceiver")), Dest::Silent).unwrap();
+        until("the new cord carries sound", &|| level(&a).is_some_and(|(s, db)| s == State::Live && db > -20.0));
+        sleep(Duration::from_secs(3));
+        let second = play("OtherApp", 47191, 1900);
+        sleep(Duration::from_secs(5));
+        println!("{:#?}", told());
+        println!("{:?}", a.cables.lock().unwrap().record_sets);
+        let old = told().into_iter().find(|t| t.name == CEF).unwrap();
+        assert_eq!((old.copies, old.part_of), (1, vec!["OtherApp".to_string(), "WebReceiver".into()]));
+        for (pc, x) in [("a", &a), ("b", &b)] {
+            println!("{pc}: {:?}", level(x));
+        }
+        end(first);
+        end(second);
+        a.shut_down(a_threads);
+        b.shut_down(b_threads);
+        println!("recorded in {}", dir.display());
+    }
+
     #[test]
     fn never_takes_the_sound_of_shackpatch() {
         let p = all(&[(10, 4, "explorer"), (20, 10, "wsjtx"), (30, 20, "shackpatch"), (40, 10, "wsjtx"), (50, 10, "ShackPatch")]);
