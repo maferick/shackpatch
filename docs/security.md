@@ -4,6 +4,10 @@ What ShackPatch protects, what it does not, and how. This design has **not been 
 security professional**, and the two libraries it relies on have not had an independent audit
 either.
 
+**Found a security problem?** Tell us privately: open
+[Report a vulnerability](https://github.com/maferick/shackpatch/security/advisories/new) on GitHub. Only the
+maintainer sees it. Please do not put it in a public issue.
+
 ## In plain words
 
 PCs that work together form a **station**. All its members hold the same secret, the station key. A
